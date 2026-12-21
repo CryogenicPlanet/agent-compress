@@ -2,14 +2,14 @@ import { Clock, Console, Context, DateTime, Effect, Layer, Result } from "effect
 import { AppConfig } from "../config.ts";
 import { AGENTS, type Role, roleOf } from "../core/agents.ts";
 import { MIN_BYTES } from "../core/media.ts";
-import { describe } from "../errors.ts";
+import { describe, VerifyError } from "../errors.ts";
 import { Compressor, DEFAULT_THREADS, type WorkerPool } from "../platform/compressor.ts";
 import { Files } from "../platform/files.ts";
 import type { MediaPointer } from "../platform/media-io.ts";
 import { type Found, Tools } from "../platform/tools.ts";
 import { Ledger } from "./ledger.ts";
 import { MediaStore } from "./media-store.ts";
-import { Rewriter } from "./rewriter.ts";
+import { NOTHING, Rewriter } from "./rewriter.ts";
 import { type Outcome, Shrinker } from "./shrinker.ts";
 
 export interface RunOptions {
@@ -105,17 +105,21 @@ const make = Effect.gen(function* () {
           const result = yield* Effect.result(work);
           if (Result.isFailure(result)) {
             yield* say(`FAILED ${file.path}: ${describe(result.failure)}`);
-            return 0;
+            return NOTHING;
           }
           // Size and date survive a rewrite, so the scan's identity still describes the file.
-          yield* ledger.record("media", [file]);
-          if (result.success.count > 0) rewritten.add(file.path);
-          return result.success.count;
+          yield* ledger.record("references", [file]);
+          if (result.success.count + result.success.updated > 0) rewritten.add(file.path);
+          return result.success;
         }),
       { concurrency: pool ? threads : 1 },
     );
-    const moved = results.reduce((a, b) => a + b, 0);
-    yield* say(`media: moved ${moved} items out of ${results.filter((n) => n > 0).length} chats`);
+    const moved = results.reduce((sum, r) => sum + r.count, 0);
+    const updated = results.reduce((sum, r) => sum + r.updated, 0);
+    yield* say(
+      `media: moved ${moved} items out of ${results.filter((r) => r.count > 0).length} chats` +
+        (updated > 0 ? `, updated ${updated} older stand-ins` : ""),
+    );
     return rewritten as ReadonlySet<string>;
   }, Effect.scoped);
 
@@ -180,7 +184,7 @@ const make = Effect.gen(function* () {
     const freeBefore = yield* files.freeBytes;
     const found = yield* idle(options.days);
     const chats = withRole(found, "log", "database").filter(
-      (f) => f.size >= MIN_BYTES && !seen.has("media", f),
+      (f) => f.size >= MIN_BYTES && !seen.has("references", f),
     );
     const media = withRole(found, "media").filter((f) => f.size >= MIN_SHARED);
     const toCompress = (from: ReadonlyArray<Found>) =>
@@ -280,7 +284,23 @@ const make = Effect.gen(function* () {
     };
   }, Effect.scoped);
 
-  return { run, usage, verify };
+  /** A chat's path, given either that or any part of its file name, such as its ID. */
+  const findChat = Effect.fn("Pipeline.findChat")(function* (chat: string) {
+    if (yield* files.exists(chat)) return chat;
+    const found = yield* tools.scan(yield* rootsOf(allRoots), 1);
+    const [match, ...others] = withRole(found, "log", "database").filter((f) =>
+      f.path.slice(f.path.lastIndexOf("/") + 1).includes(chat),
+    );
+    if (match === undefined || others.length > 0) {
+      const reason = match
+        ? `${others.length + 1} chats match, so be more specific`
+        : "no such chat";
+      return yield* new VerifyError({ path: chat, reason: `${chat}: ${reason}` });
+    }
+    return match.path;
+  });
+
+  return { run, usage, verify, findChat };
 });
 
 /** The nightly job, and the read-only reports about it. */

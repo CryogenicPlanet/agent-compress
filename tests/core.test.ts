@@ -2,6 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { decodeSpan, findImages } from "../src/core/jsonl.ts";
 import { KINDS } from "../src/core/media.ts";
 import { makePlaceholder, pointerIn } from "../src/core/placeholder.ts";
+import {
+  type Block,
+  blockAround,
+  findReferences,
+  hasNewerReferences,
+  parseReference,
+  planIntroductions,
+  writeBlock,
+  writeReference,
+} from "../src/core/reference.ts";
 import { findMedia } from "../src/core/protobuf.ts";
 import { field, media } from "./fixtures.ts";
 
@@ -67,5 +77,89 @@ describe("media in protobuf", () => {
 
   test("a signature without a matching length before it is not media", () => {
     expect(findMedia(Buffer.concat([Buffer.alloc(50), media("png", 9_000, 6)]))).toEqual([]);
+  });
+});
+
+describe("references in logs", () => {
+  const b64 = media("png", 6_001, 7).toString("base64");
+  const url = `data:image/png;base64,${b64}`;
+  const source = { type: "base64", data: b64, media_type: "image/png" };
+  const blocks: ReadonlyArray<readonly [string, object]> = [
+    ["Codex", { type: "input_image", image_url: url, detail: "original" }],
+    ["Codex without detail", { type: "input_image", image_url: url }],
+    ["Claude Code", { type: "image", source }],
+    [
+      "Claude Code, other order",
+      { type: "image", source: { type: "base64", media_type: "image/png", data: b64 } },
+    ],
+    ["Pi", { type: "image", data: b64, mimeType: "image/png" }],
+    ["Pi, other order", { type: "image", mimeType: "image/png", data: b64 }],
+  ];
+  const blocksIn = (log: Buffer): ReadonlyArray<Block> =>
+    findImages(log).flatMap((span) => blockAround(log, span) ?? []);
+
+  test.each(blocks)(
+    "%s: becomes text of the same length and comes back exactly",
+    (_name, block) => {
+      const original = Buffer.from(
+        JSON.stringify({ content: [block, { type: "text", text: "é" }] }),
+      );
+      for (const introduce of [true, false]) {
+        const log = Buffer.from(original);
+        const [found] = blocksIn(log);
+        if (found === undefined) throw new Error("no block");
+        writeReference(log, found, HASH, introduce);
+        expect(log.length).toBe(original.length);
+        const [text, after] = JSON.parse(log.toString()).content;
+        expect(text.text).toEndWith(`[image ac:0x01:${HASH}:${found.layout.letter}]`);
+        expect(text.text.includes("agent-compress show")).toBe(introduce);
+        expect(after.text).toBe("é");
+        const [reference, ...others] = findReferences(log);
+        expect(others).toEqual([]);
+        expect(reference).toMatchObject({ hash: HASH, introduced: introduce, restorable: true });
+        if (reference) expect(writeBlock(log, reference, Buffer.from(b64))).toBe(true);
+        expect(log.equals(original)).toBe(true);
+      }
+    },
+  );
+
+  test("an image quoted inside a string is not a block", () => {
+    expect(blocksIn(Buffer.from(JSON.stringify({ s: JSON.stringify(blocks[4]?.[1]) })))).toEqual(
+      [],
+    );
+  });
+
+  test("talking about references is not a reference, and a copied one cannot be restored", () => {
+    const words = `[image ac:0x01:${HASH}:g]`;
+    const chat = JSON.stringify({ text: `{"type":"input_text","text":"${words}"  }` });
+    expect(findReferences(Buffer.from(chat))).toEqual([]);
+    const copied = Buffer.from(JSON.stringify([{ type: "input_text", text: words }]));
+    expect(findReferences(copied)).toMatchObject([{ hash: HASH, restorable: false }]);
+  });
+
+  test("a newer format is noticed", () => {
+    const text = (version: string) =>
+      Buffer.from(JSON.stringify([{ type: "text", text: `[image ac:${version}:whatever]` }]));
+    expect(hasNewerReferences(text("0x02"))).toBe(true);
+    expect(hasNewerReferences(text("0x01"))).toBe(false);
+    expect(hasNewerReferences(Buffer.from(JSON.stringify(text("0x02").toString())))).toBe(false);
+  });
+
+  test("introduces itself once, and again after a compaction", () => {
+    const image = `${JSON.stringify({ content: [blocks[0]?.[1]] })}\n`;
+    const log = Buffer.from(`${image}${image}{"type":"compacted"}\n${image}${image}`);
+    const found = blocksIn(log);
+    const plan = planIntroductions(log, found, false);
+    expect(found.map((b) => plan.introduce.has(b))).toEqual([true, false, true, false]);
+    expect(planIntroductions(log, found, true).introduce.size).toBe(1);
+  });
+
+  test("references can be typed in several ways", () => {
+    const parsed = { version: "0x01", hash: HASH };
+    for (const text of [`[image ac:0x01:${HASH}:g]`, `ac:0x01:${HASH}:g`, `ac:0x01:${HASH}`]) {
+      expect(parseReference(text)).toEqual(parsed);
+    }
+    expect(parseReference("ac:0x01:01234567")?.hash).toBe("01234567");
+    expect(parseReference("../../etc/passwd")).toBeUndefined();
   });
 });

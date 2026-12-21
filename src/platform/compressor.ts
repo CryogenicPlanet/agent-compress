@@ -25,6 +25,7 @@ export type Request =
   | {
       readonly _tag: "Pointers";
       readonly path: string;
+      readonly store: string;
       readonly stageDir: string;
     }
   | {
@@ -71,6 +72,7 @@ export interface WorkerPool {
   ) => Effect.Effect<Moved, FileError>;
   readonly pointers: (
     path: string,
+    store: string,
     stageDir: string,
   ) => Effect.Effect<ReadonlyArray<MediaPointer>, IoError>;
   readonly verifyMedia: (
@@ -155,8 +157,8 @@ export class Compressor extends Context.Service<
               );
             }),
           ),
-        pointers: (path, stageDir) =>
-          run({ _tag: "Pointers", path, stageDir }, "scan", path).pipe(
+        pointers: (path, store, stageDir) =>
+          run({ _tag: "Pointers", path, store, stageDir }, "scan", path).pipe(
             Effect.flatMap((reply) =>
               reply._tag === "PointersReply"
                 ? Effect.succeed(reply.pointers)

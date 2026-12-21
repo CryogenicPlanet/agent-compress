@@ -50,7 +50,7 @@ const handle = (request: Request): Effect.Effect<Reply> => {
       );
     case "Pointers":
       return Effect.flatMap(mediaEngine, (e) =>
-        e.scanPointers(request.path, request.stageDir),
+        e.scanPointers(request.path, request.store, request.stageDir),
       ).pipe(
         Effect.match({
           onFailure: (error): Reply => ({ _tag: "Failed", reason: describe(error) }),

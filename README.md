@@ -45,6 +45,9 @@ That's it! From here on it runs by itself, and only touches chats you haven't us
 | `agent-compress restore <chat>...` | Puts the original images and clips back.            |
 | `agent-compress strip <chat>...`   | Moves images and clips out of a chat right away.    |
 | `agent-compress media <chat>...`   | Lists the stored files that a chat points to.       |
+| `agent-compress show <reference>`  | Prints where one image is stored.                   |
+
+A `<chat>` is either a file or an ID, such as the one you pass to `codex resume`.
 
 To change how long a chat must sit idle, pass `--days`:
 
@@ -64,15 +67,21 @@ it like any other file, and a tiny stand-in takes its place in the chat.
 
 ### Resuming an old chat
 
-You can resume a chat without restoring it. We tested this with Claude Code and Codex, and both remembered what
-had been said.
+You can resume a chat without restoring it. In place of each image, the agent reads a reference to it:
 
-Note that the agent now sees a small grey square where each image was, and this can mislead it. In our test,
-Claude looked at the square and took back an answer it had read correctly from the original. If the images
-matter, restore them first:
+```text
+[image ac:0x01:e4322b7d89793e99285e9c9a3405c2bb355ee9db8d68f577fcbf4503ed5f3a74:g]
+```
+
+The first one in a chat also explains how to look at the image again, which is to run `agent-compress show` and open
+the file it prints. We tested this by asking Claude Code and Codex about a detail of an old image that had never come
+up. Both fetched the image without being told to, and answered correctly.
+
+Antigravity is the exception. Its media sits in a database rather than in text, so it sees a small grey stand-in.
+Restore those chats first if the media matters:
 
 ```sh
-agent-compress restore ~/.codex/sessions/2026/01/15/rollout-example.jsonl
+agent-compress restore <chat>
 ```
 
 Once you've used the chat, it shrinks again after another idle week.
@@ -89,11 +98,23 @@ Each run does four things:
    become copy-on-write clones, which are separate files that share the same space on disk.
 4. **Compresses the text** with the LZFSE compressor built into macOS, so there's nothing else to install.
 
+### What's in a reference?
+
+`ac:0x01:<sha256>:g` has three parts after the name:
+
+- **`0x01`** is the version of the format. If it ever changes, old references stay readable, and an older
+  `agent-compress` that meets a newer one asks you to update.
+- **The SHA-256** names the file in the store, and proves that it's the right one.
+- **The letter** says how the agent wrote that image down, so `restore` can put back exactly the same bytes.
+
 ### Why do stand-ins keep the original size?
 
-Codex looks up messages by their byte position in the log, so nothing in the file can move. Each stand-in is a
-valid image, video, or audio file, padded with zeros to _exactly_ the original length. The zeros then compress
-to almost nothing. It also carries a pointer, `agent-media:<sha256>`, which is how `restore` finds the original.
+Codex looks up messages by their byte position in the log, so nothing in the file can move. References are followed by
+spaces, which JSON ignores, up to _exactly_ the original length. The spaces then compress to almost nothing.
+
+Media anywhere else gets a tiny valid image, video, or audio file of the original length instead. That covers
+Antigravity's databases, and the extra copies agents keep of what a tool returned. It carries the same hash, as
+`agent-media:<sha256>`.
 
 | Agent       | Chats live in                          | Media is embedded as                       |
 | ----------- | -------------------------------------- | ------------------------------------------ |
@@ -118,12 +139,12 @@ was busy with other work:
 
 | Command                         |   Time | Peak memory |
 | ------------------------------- | -----: | ----------: |
-| `run`, first time               |  5.2 s |      2.0 GB |
-| `run`, nothing new to do        |  0.3 s |      0.2 GB |
-| `restore`, every chat           |  1.3 s |      1.6 GB |
-| `--version` (startup time only) | 0.08 s |             |
+| `run`, first time               |  5.7 s |      1.9 GB |
+| `run`, nothing new to do        |  0.5 s |      0.2 GB |
+| `restore`, every chat           |  2.0 s |      1.6 GB |
+| `--version` (startup time only) | 0.09 s |             |
 
-The first run works through about 610 MB per second, using half your cores and at most six. To use less memory,
+The first run works through about 570 MB per second, using half your cores and at most six. To use less memory,
 pass a lower `--threads`. From a checkout, you can measure your own chats using temporary copies:
 
 ```sh
@@ -136,6 +157,7 @@ bun run bench
 - Codex compresses its oldest chats itself, as `.jsonl.zst`. `status` counts these, but `run` skips them.
 - `status` counts files that share space at full size, so Antigravity uses less than it shows.
 - We haven't tested resuming shrunken chats in Pi or Antigravity.
+- When you fork a chat, `restore` can't put images back into the copy. `show` still works there.
 
 ## Why is there no Linux version?
 

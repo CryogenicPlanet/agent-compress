@@ -3,8 +3,11 @@ import { AppConfig } from "../config.ts";
 import { Files } from "../platform/files.ts";
 import type { Found } from "../platform/tools.ts";
 
-/** Work we should not repeat until the file changes. */
-export const Stage = Schema.Literals(["media", "compress", "dedupe"]);
+/**
+ * Work we should not repeat until the file changes. "references" replaced "media" when references did, so that
+ * chats finished by an older version are looked at once more.
+ */
+export const Stage = Schema.Literals(["references", "compress", "dedupe"]);
 export type Stage = typeof Stage.Type;
 
 const Entry = Schema.Struct({

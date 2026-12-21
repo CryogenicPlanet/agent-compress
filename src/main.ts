@@ -4,7 +4,8 @@ import { Console, Data, Effect, Layer, Result } from "effect";
 import { Argument, Command, Flag } from "effect/unstable/cli";
 import { version } from "../package.json" with { type: "json" };
 import { AppConfig } from "./config.ts";
-import { describe } from "./errors.ts";
+import { isKnownVersion, parseReference } from "./core/reference.ts";
+import { describe, type FileError } from "./errors.ts";
 import { Compressor, DEFAULT_THREADS } from "./platform/compressor.ts";
 import { Files } from "./platform/files.ts";
 import { Nightly } from "./platform/nightly.ts";
@@ -26,7 +27,7 @@ const exitWith = (message: string) =>
   );
 
 const chats = Argument.String("chat").pipe(
-  Argument.withDescription("A chat log (.jsonl) or chat database (.db)"),
+  Argument.withDescription("A chat's ID, or the path of its log (.jsonl) or database (.db)"),
   Argument.atLeast(1),
 );
 
@@ -51,11 +52,19 @@ const run = Command.make(
   }),
 ).pipe(Command.withDescription("Shrink every idle chat (this is the nightly job)"));
 
+const failWith = Effect.mapError((e: FileError) => new CommandFailed({ message: describe(e) }));
+
+const findChats = Effect.fn("findChats")(function* (chats: ReadonlyArray<string>) {
+  const pipeline = yield* Pipeline;
+  return yield* Effect.forEach(chats, (chat) => pipeline.findChat(chat).pipe(failWith));
+});
+
 const rewriteEach = Effect.fn("rewriteEach")(function* (
   direction: Direction,
-  paths: ReadonlyArray<string>,
+  chats: ReadonlyArray<string>,
 ) {
   const rewriter = yield* Rewriter;
+  const paths = yield* findChats(chats);
   const results = yield* rewriter.rewriteBatch(direction, paths, Math.min(4, DEFAULT_THREADS));
   yield* Effect.forEach(results, (result, i) => {
     const path = paths[i] ?? "";
@@ -76,18 +85,43 @@ const restore = Command.make("restore", { chats }, ({ chats }) =>
   rewriteEach("restore", chats),
 ).pipe(Command.withDescription("Put the original media back into specific chats"));
 
+const show = Command.make(
+  "show",
+  {
+    references: Argument.String("reference").pipe(
+      Argument.withDescription("A reference from a chat, such as ac:0x01:<sha256>"),
+      Argument.atLeast(1),
+    ),
+  },
+  Effect.fn(function* ({ references }) {
+    const rewriter = yield* Rewriter;
+    yield* Effect.forEach(references, (reference) => {
+      const parsed = parseReference(reference);
+      if (parsed === undefined) {
+        const message = `${reference} is not a reference like ac:0x01:<sha256>`;
+        return Effect.fail(new CommandFailed({ message }));
+      }
+      if (!isKnownVersion(parsed.version)) {
+        const message = `${reference} is from a newer version, so update agent-compress first`;
+        return Effect.fail(new CommandFailed({ message }));
+      }
+      return rewriter.show(parsed.hash).pipe(failWith, Effect.flatMap(Console.log));
+    });
+  }),
+).pipe(Command.withDescription("Print where the image behind a reference is stored"));
+
 const media = Command.make(
   "media",
   { chats },
   Effect.fn(function* ({ chats }) {
     const [rewriter, store] = [yield* Rewriter, yield* MediaStore];
-    yield* Effect.forEach(chats, (path) =>
+    yield* Effect.forEach(yield* findChats(chats), (path) =>
       Effect.flatMap(rewriter.pointers(path), (pointers) =>
         Effect.forEach(pointers, (p) => Console.log(store.pathOf(p.hash, p.kind))),
       ),
     );
   }),
-).pipe(Command.withDescription("List the stored files behind a chat's placeholders"));
+).pipe(Command.withDescription("List the stored files behind a chat's images"));
 
 const status = Command.make(
   "status",
@@ -143,7 +177,7 @@ const setup = Command.make(
 
 const cli = Command.make("agent-compress").pipe(
   Command.withDescription("Keep every AI agent chat, at a fraction of the disk space"),
-  Command.withSubcommands([setup, run, strip, restore, media, status, verify]),
+  Command.withSubcommands([setup, run, show, strip, restore, media, status, verify]),
 );
 
 const Platform = Layer.mergeAll(

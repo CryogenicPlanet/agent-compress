@@ -10,10 +10,13 @@ This tool rewrites people's only copy of their chats. Being correct comes before
   ACL and extended attributes.
 - Store media before anything points to it, and sync it to disk first.
 - A placeholder is exactly as long as what it replaces. Codex keeps byte offsets into its logs in SQLite.
-- The pointer format (`agent-media:<sha256>`) and the store layout (`<ab>/<sha256>.<kind>`) are on disk in
-  thousands of chats. They can gain new kinds, but existing ones must stay readable forever.
+- Two pointer formats are on disk in thousands of chats and must stay readable forever: references in logs
+  (`ac:0x01:<sha256>:<letter>`, `src/core/reference.ts`) and hashes inside stand-in media (`agent-media:<sha256>`,
+  `src/core/placeholder.ts`). The store layout (`<ab>/<sha256>.<kind>`) is just as permanent.
+- You can add letters to a reference's layouts. Never change what one means. Any other change needs a new version.
+- Agents act on the introduction in `src/core/reference.ts`. If you reword it, test it on real ones: show an agent an
+  image, `strip` the chat, resume it, and ask about a detail that never came up.
 - Skip files that are open, recent, hard-linked, or databases with a non-empty `-wal`.
-
 - Compression writes macOS's own on-disk format (`src/core/decmpfs.ts`). Only ever do that to a staged copy, and
   compare every byte before swapping it in.
 

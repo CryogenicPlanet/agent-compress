@@ -66,13 +66,21 @@ const make = Effect.gen(function* () {
   const pointers = Effect.fn("Rewriter.pointers")(function* (path: string) {
     const engine = yield* localEngine;
     const stageDir = yield* files.stage;
-    return yield* engine.scanPointers(path, stageDir);
+    return yield* engine.scanPointers(path, store.root, stageDir);
   }, Effect.scoped);
 
   const pointersWith = (pool: WorkerPool, path: string, stageDir: string) =>
-    pool.pointers(path, stageDir);
+    pool.pointers(path, store.root, stageDir);
 
-  return { rewrite, rewriteWith, rewriteBatch, pointers, pointersWith };
+  /** The stored file behind a reference, checked against its hash. */
+  const show = Effect.fn("Rewriter.show")(function* (prefix: string) {
+    const engine = yield* localEngine;
+    const { hash, kind } = yield* engine.lookUp(store.root, prefix);
+    yield* engine.loadMedia(store.root, hash, kind);
+    return store.pathOf(hash, kind);
+  });
+
+  return { show, rewrite, rewriteWith, rewriteBatch, pointers, pointersWith };
 });
 
 /** Moves media out of chats and back. A chat is only replaced after its new version is proven equivalent. */

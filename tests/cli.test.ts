@@ -1,6 +1,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
+import { makePlaceholder } from "../src/core/placeholder.ts";
 import { AG, dump, field, makeWorld, media, writeChatDatabase } from "./fixtures.ts";
 
 setDefaultTimeout(30_000);
@@ -223,4 +224,71 @@ test("agents can keep writing to a file that was shrunk to nothing", async () =>
   expect(allocated(log)).toBe(0);
   fs.appendFileSync(log, "more\n");
   expect(fs.readFileSync(log, "utf8")).toBe("ok\nmore\n");
+});
+
+const codexImage = (image: Buffer) => ({
+  type: "input_image",
+  image_url: `data:image/png;base64,${image.toString("base64")}`,
+  detail: "original",
+});
+const texts = (path: string): ReadonlyArray<string> =>
+  fs
+    .readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .flatMap((l) => JSON.parse(l).content ?? [])
+    .map((c: { text?: string }) => c.text ?? "");
+
+test("an agent can follow a reference to the image, wherever it copies it", async () => {
+  using w = makeWorld();
+  const [a, b] = [media("png", 90_000, 31), media("png", 3_000_000, 32)];
+  const lines = [a, b, a].map((i) => `${JSON.stringify({ content: [codexImage(i)] })}\n`).join("");
+  // One enormous line, as Codex writes when it compacts a chat.
+  const history = `${JSON.stringify({ type: "compacted", content: [a, b, b, a].map(codexImage) })}\n`;
+  const log = w.write(".codex/sessions/2026/rollout-0123-abcd.jsonl", lines + history);
+  const before = fs.readFileSync(log);
+  await w.cli("run");
+
+  const words = texts(log);
+  expect(words.map((t) => t.includes("agent-compress show"))).toEqual([
+    true,
+    false,
+    false,
+    true,
+    false,
+    false,
+    false,
+  ]);
+  const reference = words[1]?.match(/ac:0x01:[0-9a-f]{64}/)?.[0] ?? "";
+  const shown = await w.cli("show", reference);
+  expect(fs.readFileSync(shown.out.trim()).equals(b)).toBe(true);
+  expect((await w.cli("show", "ac:0x02:0123456789")).out).toContain("update agent-compress");
+  expect((await w.cli("show", "ac:0x01:0123456789")).out).toContain("not in the store");
+  expect((await w.cli("verify")).out).toContain("2 stored files (7 pointers), 0 broken");
+
+  // Chats can be named by their ID.
+  expect((await w.cli("restore", "0123-nope")).out).toContain("no such chat");
+  expect((await w.cli("restore", "0123-abcd")).out).toContain("put back 7 items");
+  expect(fs.readFileSync(log).equals(before)).toBe(true);
+});
+
+test("stand-ins written by 0.1.0 become references and still restore exactly", async () => {
+  using w = makeWorld();
+  const shot = media("png", 90_000, 33);
+  const hash = new Bun.CryptoHasher("sha256").update(shot).digest("hex");
+  const log = w.write(
+    ".codex/sessions/old.jsonl",
+    `${JSON.stringify({ content: [codexImage(makePlaceholder("png", hash, shot.length) ?? shot)] })}\n`,
+  );
+  w.write(`.local/share/agent-media/${hash.slice(0, 2)}/${hash}.png`, shot);
+  // Exactly what 0.1.0 left behind, including having marked the chat as finished.
+  const s = fs.statSync(log);
+  const done = { stage: "media", path: log, size: s.size, modified: Math.floor(s.mtimeMs / 1000) };
+  w.write(".local/state/agent-compress/ledger.jsonl", `${JSON.stringify(done)}\n`);
+
+  expect((await w.cli("run")).out).toContain("updated 1 older stand-ins");
+  expect(texts(log)[0]).toContain(`[image ac:0x01:${hash}:g]`);
+  expect((await w.cli("run")).out).toContain("0 chats to check");
+  await w.cli("restore", log);
+  expect(fs.readFileSync(log, "utf8")).toBe(`${JSON.stringify({ content: [codexImage(shot)] })}\n`);
 });

@@ -3,9 +3,18 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { decodeHead, decodeSpan, encode, findImages } from "../core/jsonl.ts";
-import { type Kind, MIN_BYTES, type Span } from "../core/media.ts";
+import { type Kind, KINDS, MIN_BYTES, type Span } from "../core/media.ts";
 import { HEAD_BYTES, makePlaceholder, pointerIn } from "../core/placeholder.ts";
 import { findMedia } from "../core/protobuf.ts";
+import {
+  type Block,
+  blockAround,
+  findReferences,
+  hasNewerReferences,
+  planIntroductions,
+  writeBlock,
+  writeReference,
+} from "../core/reference.ts";
 import { ChangedError, describe, type FileError, IoError, VerifyError } from "../errors.ts";
 import { makeCopyMetadata } from "./metadata.ts";
 import { asBuffer, openDatabase, openDatabaseImmutable, type OpenDatabase } from "./sqlite.ts";
@@ -16,8 +25,11 @@ export type Direction = "strip" | "restore";
 export interface Moved {
   readonly count: number;
   readonly bytes: number;
+  /** Stand-ins from an older version, now replaced by a reference. Not part of `count`. */
+  readonly updated: number;
 }
-export const NOTHING: Moved = { count: 0, bytes: 0 };
+export const NOTHING: Moved = { count: 0, bytes: 0, updated: 0 };
+const changed = (moved: Moved): boolean => moved.count + moved.updated > 0;
 
 export interface MediaPointer {
   readonly hash: string;
@@ -48,26 +60,18 @@ const CHUNK_BYTES = 2 * 1024 * 1024;
 /** Cap per-pass decoded/encoded media cache so worker RAM stays bounded on media-heavy chats. */
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const NEWLINE = 0x0a;
-const QUOTE = 0x22;
-const COMMA = 0x2c;
-const RBRACE = 0x7d;
-const RBRACKET = 0x5d;
+/** Between two items of a JSON array. */
+const ITEM_END = Buffer.from("},{");
 
 /**
- * Find a safe split point in `view` that never splits inside a base64 image span or separates its
- * leading `"` / `,`. Prefers `\n`, falling back to a closing JSON quote (`",`, `"}`, `"]`) so huge
- * single-line Codex compaction entries stream in ~2 MB pieces instead of buffering 50+ MB at once.
+ * Where to end a chunk so that it never cuts through an image block or a reference. Neither contains a newline or
+ * `},{`. The second lets huge single-line Codex compaction entries stream instead of being read in one piece.
  */
 const safeSplitPoint = (view: Buffer): number => {
-  const nl = view.lastIndexOf(NEWLINE);
-  if (nl !== -1) return nl + 1;
-  for (let i = view.length - 2; i >= 0; i--) {
-    if (view[i] === QUOTE) {
-      const next = view[i + 1];
-      if (next === COMMA || next === RBRACE || next === RBRACKET) return i + 1;
-    }
-  }
-  return -1;
+  const newline = view.lastIndexOf(NEWLINE);
+  if (newline !== -1) return newline + 1;
+  const item = view.lastIndexOf(ITEM_END);
+  return item === -1 ? -1 : item + 1;
 };
 
 interface MediaCache {
@@ -82,7 +86,7 @@ const makeMediaCache = (): MediaCache => {
   return {
     get: (key) => map.get(key),
     set: (key, value) => {
-      if (value.length > MAX_CACHE_BYTES) return;
+      if (value.length > MAX_CACHE_BYTES || map.has(key)) return;
       while (state.bytes + value.length > MAX_CACHE_BYTES && map.size > 0) {
         const oldest = map.keys().next();
         if (oldest.done) break;
@@ -106,7 +110,13 @@ export const hashOf = (bytes: Buffer): string =>
 export const storePathOf = (store: string, hash: string, kind: Kind): string =>
   `${store}/${hash.slice(0, 2)}/${hash}.${kind}`;
 
-const add = (a: Moved, b: Moved): Moved => ({ count: a.count + b.count, bytes: a.bytes + b.bytes });
+const STORED_NAME = /^([0-9a-f]{64})\.(png|jpg|mp4|mp3)$/;
+
+const add = (a: Moved, b: Moved): Moved => ({
+  count: a.count + b.count,
+  bytes: a.bytes + b.bytes,
+  updated: a.updated + b.updated,
+});
 
 const attempt = <A>(operation: string, path: string, run: () => A) =>
   Effect.try({ try: run, catch: (cause) => new IoError({ operation, path, cause }) });
@@ -241,6 +251,94 @@ export const makeMediaEngine = Effect.gen(function* () {
       return out;
     });
 
+  /** The stored file whose hash starts with this. Two matches are refused rather than guessed between. */
+  const lookUp = (
+    store: string,
+    prefix: string,
+  ): Effect.Effect<MediaPointer, IoError | VerifyError> =>
+    Effect.gen(function* () {
+      const dir = `${store}/${prefix.slice(0, 2)}`;
+      const names = yield* attempt("look up", dir, () =>
+        fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.startsWith(prefix)) : [],
+      );
+      const [match, ...others] = names.flatMap((name) => {
+        const [, hash, extension] = name.match(STORED_NAME) ?? [];
+        const kind = KINDS.find((k) => k === extension);
+        return hash !== undefined && kind !== undefined ? [{ hash, kind }] : [];
+      });
+      if (match === undefined || others.length > 0) {
+        const problem =
+          match === undefined ? "is not in the store" : "matches several stored files";
+        return yield* new VerifyError({ path: store, reason: `image ${prefix} ${problem}` });
+      }
+      return match;
+    });
+
+  /** Puts back every image block that a reference stands for. */
+  const restoreReferences = (
+    store: string,
+    log: Buffer,
+    cache?: MediaCache,
+  ): Effect.Effect<Moved, FileError> =>
+    Effect.gen(function* () {
+      if (hasNewerReferences(log)) {
+        return yield* new VerifyError({
+          path: store,
+          reason: "this chat was shrunk by a newer version of agent-compress, so update it first",
+        });
+      }
+      let moved = NOTHING;
+      for (const reference of findReferences(log)) {
+        if (!reference.restorable) continue;
+        const { hash } = reference;
+        const base64 =
+          cache?.get(hash) ??
+          (yield* Effect.flatMap(lookUp(store, hash), ({ kind }) =>
+            loadMedia(store, hash, kind, undefined, encode),
+          ));
+        cache?.set(hash, base64);
+        if (!writeBlock(log, reference, base64)) {
+          return yield* new VerifyError({
+            path: store,
+            reason: `image ${hash} has the wrong size`,
+          });
+        }
+        moved = add(moved, { count: 1, bytes: base64.length, updated: 0 });
+      }
+      return moved;
+    });
+
+  /** Turns image blocks into references. Images anywhere else keep a stand-in of the same type. */
+  const refer = (store: string, log: Buffer, chat: { introduced: boolean }) =>
+    Effect.gen(function* () {
+      const found = findImages(log).flatMap((span) => {
+        const block = blockAround(log, span);
+        return block ? [{ span, block }] : [];
+      });
+      if (found.length === 0 && !chat.introduced) return NOTHING;
+      let moved = NOTHING;
+      const hashes = new Map<Block, string>();
+      for (const { span, block } of found) {
+        const existing = pointerIn(LOG.head(log, span));
+        const media = existing === undefined ? LOG.decode(log, span) : undefined;
+        if (media !== undefined) yield* saveMedia(store, hashOf(media), span.kind, media);
+        const hash = existing ?? (media && hashOf(media));
+        if (hash === undefined) continue;
+        hashes.set(block, hash);
+        const size = span.end - span.start;
+        moved = add(
+          moved,
+          media ? { count: 1, bytes: size, updated: 0 } : { ...NOTHING, updated: 1 },
+        );
+      }
+      const plan = planIntroductions(log, [...hashes.keys()], chat.introduced);
+      chat.introduced = plan.known;
+      for (const [block, hash] of hashes) {
+        writeReference(log, block, hash, plan.introduce.has(block));
+      }
+      return moved;
+    });
+
   /** Applies replacements directly into `container` (spans are non-overlapping and same-length). */
   const rewriteContainer = (
     direction: Direction,
@@ -282,7 +380,22 @@ export const makeMediaEngine = Effect.gen(function* () {
           bytes += restored.length;
         }
       }
-      return { count, bytes };
+      return { count, bytes, updated: 0 };
+    });
+
+  const rewriteChunk = (
+    direction: Direction,
+    store: string,
+    log: Buffer,
+    chat: { introduced: boolean },
+    cache?: MediaCache,
+  ): Effect.Effect<Moved, FileError> =>
+    Effect.gen(function* () {
+      const references =
+        direction === "strip"
+          ? yield* refer(store, log, chat)
+          : yield* restoreReferences(store, log, cache);
+      return add(references, yield* rewriteContainer(direction, LOG, store, log, cache));
     });
 
   /** Modifies owned buffers `a` and `b` in place when restoring pointers to avoid extra copies. */
@@ -296,8 +409,10 @@ export const makeMediaEngine = Effect.gen(function* () {
     Effect.gen(function* () {
       if (a.length !== b.length) return false;
       if (a.equals(b)) return true;
-      yield* rewriteContainer("restore", format, store, a, verifiedCache);
-      yield* rewriteContainer("restore", format, store, b, verifiedCache);
+      for (const side of [a, b]) {
+        if (format === LOG) yield* restoreReferences(store, side, verifiedCache);
+        yield* rewriteContainer("restore", format, store, side, verifiedCache);
+      }
       return a.equals(b);
     });
 
@@ -343,8 +458,8 @@ export const makeMediaEngine = Effect.gen(function* () {
         const restoreCache = direction === "restore" ? makeMediaCache() : undefined;
         let copyFd: number | undefined;
         let bytesBeforeFirstPatch = 0;
-        let count = 0;
-        let bytes = 0;
+        let moved = NOTHING;
+        const chat = { introduced: false };
 
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
@@ -356,8 +471,8 @@ export const makeMediaEngine = Effect.gen(function* () {
         for (;;) {
           const chunk = yield* reader.next;
           if (chunk === undefined) break;
-          const m = yield* rewriteContainer(direction, LOG, store, chunk, restoreCache);
-          if (m.count === 0) {
+          const m = yield* rewriteChunk(direction, store, chunk, chat, restoreCache);
+          if (!changed(m)) {
             if (copyFd === undefined) {
               bytesBeforeFirstPatch += chunk.length;
             } else {
@@ -388,8 +503,7 @@ export const makeMediaEngine = Effect.gen(function* () {
           }
           const fd = copyFd;
           yield* attempt("write", copy, () => writeAll(fd, chunk));
-          count += m.count;
-          bytes += m.bytes;
+          moved = add(moved, m);
         }
 
         if (copyFd !== undefined) {
@@ -400,10 +514,10 @@ export const makeMediaEngine = Effect.gen(function* () {
             fs.closeSync(fd);
           });
         }
-        return { count, bytes };
+        return moved;
       }).pipe(Effect.scoped);
 
-      if (moved.count === 0) return NOTHING;
+      if (!changed(moved)) return NOTHING;
       if (!(yield* verifyLogsEquivalent(path, copy, store))) {
         return yield* new VerifyError({
           path,
@@ -549,6 +663,7 @@ export const makeMediaEngine = Effect.gen(function* () {
   /** Scan a log (streaming in chunks) or database (immutable read-only when clean) for pointers. */
   const scanPointers = (
     path: string,
+    store: string,
     stageDir: string,
   ): Effect.Effect<ReadonlyArray<MediaPointer>, IoError> =>
     Effect.gen(function* () {
@@ -568,6 +683,11 @@ export const makeMediaEngine = Effect.gen(function* () {
           const chunk = yield* reader.next;
           if (chunk === undefined) break;
           for (const p of from(LOG, chunk)) found.push(p);
+          for (const { hash, layout } of findReferences(chunk)) {
+            // When it cannot be found, point at where it should be, so that checking it reports it.
+            const missing: MediaPointer = { hash, kind: layout.kind };
+            found.push(yield* lookUp(store, hash).pipe(Effect.orElseSucceed(() => missing)));
+          }
         }
         return found;
       }
@@ -624,5 +744,5 @@ export const makeMediaEngine = Effect.gen(function* () {
       return broken;
     });
 
-  return { rewriteFile, scanPointers, verifyMediaBatch };
+  return { rewriteFile, scanPointers, verifyMediaBatch, lookUp, loadMedia };
 });
