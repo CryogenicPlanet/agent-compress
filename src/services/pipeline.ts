@@ -1,8 +1,11 @@
 import { Clock, Console, Context, DateTime, Effect, Layer, Result } from "effect";
 import { AppConfig } from "../config.ts";
 import { AGENTS, type Role, roleOf } from "../core/agents.ts";
+import { MIN_BYTES } from "../core/media.ts";
 import { describe } from "../errors.ts";
+import { Compressor, DEFAULT_THREADS, type WorkerPool } from "../platform/compressor.ts";
 import { Files } from "../platform/files.ts";
+import type { MediaPointer } from "../platform/media-io.ts";
 import { type Found, Tools } from "../platform/tools.ts";
 import { Ledger } from "./ledger.ts";
 import { MediaStore } from "./media-store.ts";
@@ -16,10 +19,9 @@ export interface RunOptions {
   readonly threads: number;
 }
 
-/** Below this, compression saves at most a block or two. */
-const MIN_TEXT = 16_384;
 /** Below this, sharing media is not worth a clone. */
 const MIN_SHARED = 65_536;
+const VERIFY_BATCH = 64;
 
 export const formatBytes = (bytes: number): string =>
   bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
@@ -31,6 +33,7 @@ const make = Effect.gen(function* () {
   const config = yield* AppConfig;
   const files = yield* Files;
   const tools = yield* Tools;
+  const compressor = yield* Compressor;
   const ledger = yield* Ledger;
   const store = yield* MediaStore;
   const rewriter = yield* Rewriter;
@@ -52,7 +55,7 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const cutoff = now / 1000 - days * 86_400;
     const [open, found] = yield* Effect.all(
-      [tools.openPaths, tools.scan(yield* rootsOf(allRoots), 4_096)],
+      [tools.openPaths, tools.scan(yield* rootsOf(allRoots), 1)],
       { concurrency: 2 },
     );
     return found.filter(
@@ -80,27 +83,50 @@ const make = Effect.gen(function* () {
   const settled = (outcomes: ReadonlyArray<Outcome>): ReadonlyArray<Found> =>
     outcomes.flatMap((o) => (o._tag === "Failed" ? [] : [o.file]));
 
-  const moveMedia = Effect.fn("Pipeline.moveMedia")(function* (chats: ReadonlyArray<Found>) {
-    const results = yield* Effect.forEach(chats, (file) =>
-      Effect.gen(function* () {
-        const result = yield* Effect.result(rewriter.rewrite("strip", file.path));
-        if (Result.isFailure(result)) {
-          yield* say(`FAILED ${file.path}: ${describe(result.failure)}`);
-          return 0;
-        }
-        // Size and date survive a rewrite, so the scan's identity still describes the file.
-        yield* ledger.record("media", [file]);
-        return result.success.count;
-      }),
+  const moveMedia = Effect.fn("Pipeline.moveMedia")(function* (
+    chats: ReadonlyArray<Found>,
+    pool: WorkerPool | undefined,
+    threads: number,
+  ) {
+    if (chats.length === 0) {
+      yield* say("media: moved 0 items out of 0 chats");
+      return new Set<string>() as ReadonlySet<string>;
+    }
+    const stageDir = yield* files.stage;
+    const rewritten = new Set<string>();
+    const largestFirst = chats.toSorted((a, b) => b.size - a.size);
+    const results = yield* Effect.forEach(
+      largestFirst,
+      (file) =>
+        Effect.gen(function* () {
+          const work = pool
+            ? rewriter.rewriteWith(pool, "strip", file.path, stageDir)
+            : rewriter.rewrite("strip", file.path);
+          const result = yield* Effect.result(work);
+          if (Result.isFailure(result)) {
+            yield* say(`FAILED ${file.path}: ${describe(result.failure)}`);
+            return 0;
+          }
+          // Size and date survive a rewrite, so the scan's identity still describes the file.
+          yield* ledger.record("media", [file]);
+          if (result.success.count > 0) rewritten.add(file.path);
+          return result.success.count;
+        }),
+      { concurrency: pool ? threads : 1 },
     );
     const moved = results.reduce((a, b) => a + b, 0);
     yield* say(`media: moved ${moved} items out of ${results.filter((n) => n > 0).length} chats`);
-  });
+    return rewritten as ReadonlySet<string>;
+  }, Effect.scoped);
 
   const shareMedia = Effect.fn("Pipeline.shareMedia")(function* (
     media: ReadonlyArray<Found>,
     isDone: (file: Found) => boolean,
   ) {
+    if (!media.some((f) => !isDone(f))) {
+      yield* say(`sharing: 0 duplicate media files, ${formatBytes(0)}`);
+      return;
+    }
     const stored = yield* tools.scan(yield* Effect.filter([store.root], files.exists), MIN_SHARED);
     const storedSizes = new Set(stored.map((f) => f.size));
     const bySize = Map.groupBy(media, (f) => f.size);
@@ -119,9 +145,16 @@ const make = Effect.gen(function* () {
 
   const compressText = Effect.fn("Pipeline.compressText")(function* (
     text: ReadonlyArray<Found>,
+    pool: WorkerPool | undefined,
     threads: number,
   ) {
-    const compress = yield* shrinker.startCompressing(threads);
+    if (text.length === 0) {
+      yield* say(`compression: 0 files, ${formatBytes(0)}`);
+      return;
+    }
+    const compress = pool
+      ? yield* shrinker.makeCompressor(pool)
+      : yield* shrinker.startCompressing(threads);
     // Biggest first, so that one large chat is not left running alone at the end.
     const largestFirst = text.toSorted((a, b) => b.size - a.size);
     const all = yield* Effect.forEach(
@@ -129,11 +162,14 @@ const make = Effect.gen(function* () {
       Effect.fn(function* (file) {
         const outcome = yield* compress(file);
         yield* reportFailures([outcome]);
-        // Files that did not shrink would otherwise be retried every night.
-        if (outcome._tag === "Unchanged") yield* ledger.record("compress", [file]);
         return outcome;
       }),
       { concurrency: threads },
+    );
+    // Files that did not shrink would otherwise be retried every night.
+    yield* ledger.record(
+      "compress",
+      all.flatMap((o) => (o._tag === "Unchanged" ? [o.file] : [])),
     );
     yield* say(`compression: ${shrunk(all)} files, ${formatBytes(savedBy(all))}`);
   }, Effect.scoped);
@@ -143,21 +179,38 @@ const make = Effect.gen(function* () {
     const seen = yield* ledger.load;
     const freeBefore = yield* files.freeBytes;
     const found = yield* idle(options.days);
-    const chats = withRole(found, "log", "database").filter((f) => !seen.has("media", f));
+    const chats = withRole(found, "log", "database").filter(
+      (f) => f.size >= MIN_BYTES && !seen.has("media", f),
+    );
     const media = withRole(found, "media").filter((f) => f.size >= MIN_SHARED);
     const toCompress = (from: ReadonlyArray<Found>) =>
       withRole(from, "log", "database", "text").filter(
-        (f) => f.size >= MIN_TEXT && !f.compressed && !seen.has("compress", f),
+        (f) => f.allocated > 0 && !f.compressed && !seen.has("compress", f),
       );
+    const initialCompress = toCompress(found);
     yield* say(
       `${found.length} idle files: ${chats.length} chats to check for media, ` +
-        `${toCompress(found).length} files (${formatBytes(sumOf(toCompress(found)))}) to compress`,
+        `${initialCompress.length} files (${formatBytes(sumOf(initialCompress))}) to compress`,
     );
     if (options.dryRun) return;
-    yield* moveMedia(chats);
+    // Share one worker pool across moveMedia and compressText whenever there is work to do.
+    const needPool = chats.length > 1 || initialCompress.length > 0;
+    const pool = needPool ? yield* compressor.start(options.threads) : undefined;
+    const rewritten = yield* moveMedia(chats, pool, options.threads);
     yield* shareMedia(media, (f) => seen.has("dedupe", f));
-    // Rewriting a chat undoes its compression, so look again.
-    yield* compressText(toCompress(yield* idle(options.days)), options.threads);
+    // Rewriting a chat undoes its compression, so mark those uncompressed without rescanning disk.
+    const afterMedia =
+      rewritten.size === 0
+        ? found
+        : found.map((f) => (rewritten.has(f.path) ? { ...f, compressed: false } : f));
+    const candidates = toCompress(afterMedia);
+    const open =
+      chats.length > 0 && candidates.length > 0 ? yield* tools.openPaths : new Set<string>();
+    const ready =
+      open.size === 0
+        ? candidates
+        : candidates.filter((f) => !open.has(f.path) && !open.has(`${f.path}-wal`));
+    yield* compressText(ready, pool, options.threads);
     const freeAfter = yield* files.freeBytes;
     yield* say(
       `done: ${formatBytes(freeAfter)} free, ${formatBytes(freeAfter - freeBefore)} more than before`,
@@ -189,27 +242,43 @@ const make = Effect.gen(function* () {
   /** Check that everything our placeholders point to is still there and undamaged. */
   const verify = Effect.fn("Pipeline.verify")(function* () {
     const found = yield* tools.scan(yield* rootsOf(allRoots), 4_096);
-    const chats = withRole(found, "log", "database");
-    const pointers = yield* Effect.forEach(chats, (chat) =>
-      rewriter
-        .pointers(chat.path)
-        .pipe(
-          Effect.catch((error) =>
-            say(`could not read ${chat.path}: ${describe(error)}`).pipe(Effect.as([])),
+    const chats = withRole(found, "log", "database").toSorted((a, b) => b.size - a.size);
+    if (chats.length === 0) return { chats: 0, pointers: 0, unique: 0, broken: [] };
+
+    const stageDir = yield* files.stage;
+    const workers = Math.min(DEFAULT_THREADS, chats.length);
+    const pool = yield* compressor.start(workers);
+    const pointers = yield* Effect.forEach(
+      chats,
+      (chat) =>
+        rewriter
+          .pointersWith(pool, chat.path, stageDir)
+          .pipe(
+            Effect.catch((error) =>
+              say(`could not read ${chat.path}: ${describe(error)}`).pipe(Effect.as([])),
+            ),
           ),
-        ),
+      { concurrency: workers },
     );
-    const unique = new Map(pointers.flat().map((p) => [p.hash, p.kind] as const));
-    const checks = yield* Effect.forEach([...unique], ([hash, kind]) =>
-      Effect.result(store.load(hash, kind)),
+    const allPointers = pointers.flat();
+    const unique = new Map(allPointers.map((p) => [p.hash, p.kind] as const));
+    const uniqueItems: Array<MediaPointer> = [...unique].map(([hash, kind]) => ({ hash, kind }));
+    const batches: Array<ReadonlyArray<MediaPointer>> = [];
+    for (let i = 0; i < uniqueItems.length; i += VERIFY_BATCH) {
+      batches.push(uniqueItems.slice(i, i + VERIFY_BATCH));
+    }
+    const brokenBatches = yield* Effect.forEach(
+      batches,
+      (batch) => pool.verifyMedia(store.root, batch),
+      { concurrency: workers },
     );
     return {
       chats: chats.length,
-      pointers: pointers.flat().length,
+      pointers: allPointers.length,
       unique: unique.size,
-      broken: checks.flatMap((c) => (Result.isFailure(c) ? [describe(c.failure)] : [])),
+      broken: brokenBatches.flat(),
     };
-  });
+  }, Effect.scoped);
 
   return { run, usage, verify };
 });

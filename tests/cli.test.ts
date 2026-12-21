@@ -140,3 +140,87 @@ test("only one run at a time", async () => {
   expect(run.code).toBe(1);
   expect(run.out).toContain("another run is in progress");
 });
+
+test("small files and Pi exit codes shrink inline to zero or one APFS block", async () => {
+  using w = makeWorld();
+  const exit = w.write(".pi/agent/logs/cmd.exit", "0\n");
+  const smallLog = w.write(".pi/agent/logs/small.log", "ok\n".repeat(400));
+  const medLog = w.write(".pi/agent/logs/med.log", '{"msg":"repeated text"}\n'.repeat(400));
+  const [exitBefore, smallBefore, medBefore] = [
+    fs.readFileSync(exit),
+    fs.readFileSync(smallLog),
+    fs.readFileSync(medLog),
+  ];
+
+  expect((await w.cli("run")).code).toBe(0);
+  expect(allocated(exit)).toBe(0);
+  expect(allocated(smallLog)).toBe(0);
+  expect(allocated(medLog)).toBeLessThanOrEqual(4_096);
+  expect(fs.readFileSync(exit).equals(exitBefore)).toBe(true);
+  expect(fs.readFileSync(smallLog).equals(smallBefore)).toBe(true);
+  expect(fs.readFileSync(medLog).equals(medBefore)).toBe(true);
+  expect((await w.cli("run")).out).toContain("0 files (0.0 MB) to compress");
+});
+
+test("multi-chunk logs and long single-line JSON entries round-trip byte for byte", async () => {
+  using w = makeWorld();
+  const [imgA, imgB] = [media("png", 250_000, 11), media("jpg", 250_000, 12)];
+  const b64A = imgA.toString("base64");
+  const b64B = imgB.toString("base64");
+  // Build a > 4 MB log with both multi-line chunks and a single > 2.5 MB JSON line spanning chunks.
+  const pad = "x".repeat(900_000);
+  const bigLine = `${JSON.stringify({ a: pad, img1: `data:image/png;base64,${b64A}`, b: pad, img2: `data:image/jpeg;base64,${b64B}`, c: pad })}\n`;
+  const multi = `${JSON.stringify({ pad })}\n`.repeat(3) + bigLine + line(imgA, "tail");
+  const log = w.write(".codex/sessions/2026/02/big.jsonl", multi);
+  const before = fs.readFileSync(log);
+
+  expect((await w.cli("run")).code).toBe(0);
+  expect(allocated(log)).toBeLessThan(before.length / 5);
+  expect((await w.cli("verify")).out).toContain("3 pointers), 0 broken");
+  expect((await w.cli("restore", log)).out).toContain("put back 3 items");
+  expect(fs.readFileSync(log).equals(before)).toBe(true);
+});
+
+test("creation dates and extended attributes survive every kind of change", async () => {
+  using w = makeWorld();
+  const [shot, clip] = [media("png", 90_000, 21), media("mp4", 200_000, 22)];
+  const db = w.path(`${AG}/conversations/c.db`);
+  writeChatDatabase(db, [field(5, clip)]);
+  const paths = [
+    db,
+    w.write(".codex/sessions/a.jsonl", line(shot)),
+    w.write(".pi/agent/logs/big.log", "the same line again\n".repeat(20_000)),
+    w.write(".pi/agent/logs/tiny.log", "ok\n"),
+    w.write(`${AG}/brain/c/clip.mp4`, clip),
+  ];
+  const day = (n: number) => 1_700_000_000 + n * 86_400;
+  paths.forEach((path, i) => {
+    // Setting an older modification date pulls the creation date back too.
+    fs.utimesSync(path, day(i), day(i));
+    fs.utimesSync(path, day(i) + 5_000, day(i) + 5_000);
+    Bun.spawnSync(["/usr/bin/xattr", "-w", "user.note", `note ${i}`, path]);
+  });
+  const facts = (path: string) => {
+    const s = fs.statSync(path, { bigint: true });
+    const note = Bun.spawnSync(["/usr/bin/xattr", "-p", "user.note", path]).stdout.toString();
+    return { born: s.birthtimeNs, modified: s.mtimeNs, size: s.size, note };
+  };
+  const before = paths.map(facts);
+  expect(before.every((f) => f.born < f.modified)).toBe(true);
+
+  const run = await w.cli("run");
+  expect(run.out).toContain("moved 2 items out of 2 chats");
+  expect(run.out).toContain("sharing: 1 duplicate media files");
+  expect(paths.map(facts)).toEqual(before);
+  await w.cli("restore", ...paths.slice(0, 2));
+  expect(paths.map(facts)).toEqual(before);
+});
+
+test("agents can keep writing to a file that was shrunk to nothing", async () => {
+  using w = makeWorld();
+  const log = w.write(".pi/agent/logs/tiny.log", "ok\n");
+  await w.cli("run");
+  expect(allocated(log)).toBe(0);
+  fs.appendFileSync(log, "more\n");
+  expect(fs.readFileSync(log, "utf8")).toBe("ok\nmore\n");
+});

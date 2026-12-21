@@ -107,7 +107,7 @@ to almost nothing. It also carries a pointer, `agent-media:<sha256>`, which is h
 
 ### How are chats kept safe?
 
-The original is never edited. Every change is made to a clone, which replaces the original only after passing
+The original is never edited. Every change is made to a separate copy, which replaces the original only after passing
 these checks:
 
 - The media is on disk before any chat points to it.
@@ -116,18 +116,18 @@ these checks:
 
 ## Performance
 
-These numbers come from 334 real chats (3.8 GB) across all four agents, on a Mac with 12 performance cores that
+These numbers come from 334 real chats (3.2 GB) across all four agents, on a Mac with 12 performance cores that
 was busy with other work:
 
 | Command                         |   Time | Peak memory |
 | ------------------------------- | -----: | ----------: |
-| `run`, first time               | 15.4 s |      1.4 GB |
-| `run`, nothing new to do        |  0.6 s |      0.1 GB |
-| `restore`, every chat           |  7.1 s |      1.6 GB |
-| `--version` (startup time only) | 0.09 s |             |
+| `run`, first time               |  5.2 s |      2.0 GB |
+| `run`, nothing new to do        |  0.3 s |      0.2 GB |
+| `restore`, every chat           |  1.3 s |      1.6 GB |
+| `--version` (startup time only) | 0.08 s |             |
 
-The first run works through 250 MB per second. From a checkout, you can measure your own chats using
-temporary copies:
+The first run works through about 610 MB per second, using half your cores and at most six. To use less memory,
+pass a lower `--threads`. From a checkout, you can measure your own chats using temporary copies:
 
 ```sh
 bun run bench
@@ -136,7 +136,6 @@ bun run bench
 ## Limits
 
 - Only PNG, JPEG, MP4, and MP3 media moves out. Other formats stay in the chat.
-- Each chat is loaded into memory whole. A 2.5 GB log needed 2.7 GB.
 - Codex compresses its oldest chats itself, as `.jsonl.zst`. `status` counts these, but `run` skips them.
 - `status` counts files that share space at full size, so Antigravity uses less than it shows.
 - We haven't tested resuming shrunken chats in Pi or Antigravity.

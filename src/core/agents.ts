@@ -11,7 +11,7 @@ export const AGENTS: ReadonlyArray<Agent> = [
   { name: "Antigravity", roots: [".t3/userdata/providers/antigravity"] },
 ];
 
-export const TEXT_EXTENSIONS = ["jsonl", "json", "log", "txt", "md", "db"] as const;
+export const TEXT_EXTENSIONS = ["jsonl", "json", "log", "txt", "md", "db", "exit"] as const;
 /** Codex zstd-compresses its oldest chats itself. We count them but leave them alone. */
 export const OTHER_EXTENSIONS = ["zst"] as const;
 export const MEDIA_EXTENSIONS = [

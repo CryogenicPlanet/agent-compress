@@ -1,37 +1,34 @@
 import { Context, Effect, Layer } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
-import { MEDIA_EXTENSIONS, OTHER_EXTENSIONS, TEXT_EXTENSIONS } from "../core/agents.ts";
 import { IoError } from "../errors.ts";
+import { Compressor } from "./compressor.ts";
+import { type Found, makeScanner } from "./scan.ts";
 
-/** One file found on disk. `modified` is in whole seconds, which is all `find` needs. */
-export interface Found {
-  readonly path: string;
-  readonly size: number;
-  readonly allocated: number;
-  readonly modified: number;
-  readonly compressed: boolean;
-}
+export type { Found };
 
-/** UF_COMPRESSED from sys/stat.h: the file uses transparent compression. */
-const UF_COMPRESSED = 0x20;
-
-const parseFound = (line: string): ReadonlyArray<Found> => {
-  const [flags, size, blocks, modified, ...path] = line.split("|");
-  return path.length === 0
-    ? []
-    : [
-        {
-          path: path.join("|"),
-          size: Number(size),
-          allocated: Number(blocks) * 512,
-          modified: Number(modified),
-          compressed: (Number(flags) & UF_COMPRESSED) !== 0,
-        },
-      ];
+const parseOpenPaths = (text: string): ReadonlySet<string> => {
+  const open = new Set<string>();
+  let start = 0;
+  for (;;) {
+    const end = text.indexOf("\n", start);
+    const stop = end === -1 ? text.length : end;
+    if (
+      stop - start > 2 &&
+      text.charCodeAt(start) === 0x6e &&
+      text.charCodeAt(start + 1) === 0x2f
+    ) {
+      open.add(text.slice(start + 1, stop));
+    }
+    if (end === -1) break;
+    start = end + 1;
+  }
+  return open;
 };
 
 const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const compressor = yield* Compressor;
+  const localScan = yield* Effect.cached(makeScanner);
 
   const output = (command: string, args: ReadonlyArray<string>) =>
     spawner
@@ -39,33 +36,34 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError((cause) => new IoError({ operation: command, path: "", cause })));
 
   /** Every file with an extension we handle. Hard-linked files are left out: a swap would split them. */
-  const scan = (roots: ReadonlyArray<string>, minBytes: number) => {
-    const names = [...TEXT_EXTENSIONS, ...MEDIA_EXTENSIONS, ...OTHER_EXTENSIONS].flatMap((e, i) => [
-      ...(i === 0 ? [] : ["-o"]),
-      "-iname",
-      `*.${e}`,
-    ]);
-    const args = ["-x", ...roots, "-type", "f", "-links", "1", "-size", `+${minBytes - 1}c`];
-    const stat = ["-exec", "/usr/bin/stat", "-f", "%f|%z|%b|%m|%N", "{}", "+"];
-    return roots.length === 0
-      ? Effect.succeed<ReadonlyArray<Found>>([])
-      : output("/usr/bin/find", [...args, "(", ...names, ")", ...stat]).pipe(
-          Effect.map((text): ReadonlyArray<Found> => text.split("\n").flatMap(parseFound)),
-        );
-  };
+  const scan = Effect.fn("Tools.scan")(function* (
+    roots: ReadonlyArray<string>,
+    minBytes: number,
+  ): Effect.fn.Return<ReadonlyArray<Found>, IoError> {
+    if (roots.length === 0) return [];
+    if (roots.length === 1) {
+      const scanOne = yield* localScan;
+      return yield* scanOne(roots[0] ?? "", minBytes);
+    }
+    const workers = Math.min(4, roots.length);
+    return yield* Effect.gen(function* () {
+      const pool = yield* compressor.start(workers);
+      const lists = yield* Effect.forEach(roots, (root) => pool.scan(root, minBytes), {
+        concurrency: workers,
+      });
+      return lists.flat();
+    }).pipe(Effect.scoped);
+  });
 
-  /** Paths any process has open right now. Without -nP, lsof spends ten seconds on network name lookups. */
-  const openPaths = output("/usr/sbin/lsof", ["-nPlw", "-Fn"]).pipe(
-    Effect.map(
-      (text): ReadonlySet<string> =>
-        new Set(text.split("\n").flatMap((line) => (line.startsWith("n/") ? [line.slice(1)] : []))),
-    ),
+  /** Paths any process has open right now. Skips executable mappings (txt) and cwd/rtd for speed. */
+  const openPaths = output("/usr/sbin/lsof", ["-nPlw", "-Fn", "-d", "^txt,^cwd,^rtd"]).pipe(
+    Effect.map(parseOpenPaths),
   );
 
   return { scan, openPaths };
 });
 
-/** The macOS command-line tools we lean on. */
+/** The macOS system queries we lean on. */
 export class Tools extends Context.Service<Tools, Effect.Success<typeof make>>()(
   "agent-compress/Tools",
 ) {

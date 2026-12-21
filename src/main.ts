@@ -5,7 +5,7 @@ import { Argument, Command, Flag } from "effect/unstable/cli";
 import { version } from "../package.json" with { type: "json" };
 import { AppConfig } from "./config.ts";
 import { describe } from "./errors.ts";
-import { Compressor } from "./platform/compressor.ts";
+import { Compressor, DEFAULT_THREADS } from "./platform/compressor.ts";
 import { Files } from "./platform/files.ts";
 import { Nightly } from "./platform/nightly.ts";
 import { Tools } from "./platform/tools.ts";
@@ -42,8 +42,8 @@ const run = Command.make(
       Flag.withDefault(false),
     ),
     threads: Flag.Int("threads").pipe(
-      Flag.withDescription("Compression threads"),
-      Flag.withDefault(4),
+      Flag.withDescription("Worker threads"),
+      Flag.withDefault(DEFAULT_THREADS),
     ),
   },
   Effect.fn(function* (options) {
@@ -56,16 +56,14 @@ const rewriteEach = Effect.fn("rewriteEach")(function* (
   paths: ReadonlyArray<string>,
 ) {
   const rewriter = yield* Rewriter;
-  const results = yield* Effect.forEach(paths, (path) =>
-    Effect.gen(function* () {
-      const result = yield* Effect.result(rewriter.rewrite(direction, path));
-      const line = Result.isFailure(result)
-        ? `FAILED: ${describe(result.failure)}`
-        : `${direction === "strip" ? "moved out" : "put back"} ${result.success.count} items, ${formatBytes(result.success.bytes)}`;
-      yield* Console.log(`${line}: ${path}`);
-      return result;
-    }),
-  );
+  const results = yield* rewriter.rewriteBatch(direction, paths, Math.min(4, DEFAULT_THREADS));
+  yield* Effect.forEach(results, (result, i) => {
+    const path = paths[i] ?? "";
+    const line = Result.isFailure(result)
+      ? `FAILED: ${describe(result.failure)}`
+      : `${direction === "strip" ? "moved out" : "put back"} ${result.success.count} items, ${formatBytes(result.success.bytes)}`;
+    return Console.log(`${line}: ${path}`);
+  });
   const failed = results.filter(Result.isFailure).length;
   if (failed > 0)
     return yield* new CommandFailed({ message: `${failed} of ${paths.length} failed` });
@@ -148,10 +146,12 @@ const cli = Command.make("agent-compress").pipe(
   Command.withSubcommands([setup, run, strip, restore, media, status, verify]),
 );
 
-const Platform = Layer.mergeAll(Files.layer, Tools.layer, Compressor.layer, Nightly.layer).pipe(
-  Layer.provideMerge(AppConfig.layer),
-  Layer.provideMerge(BunServices.layer),
-);
+const Platform = Layer.mergeAll(
+  Files.layer,
+  Tools.layer.pipe(Layer.provide(Compressor.layer)),
+  Compressor.layer,
+  Nightly.layer,
+).pipe(Layer.provideMerge(AppConfig.layer), Layer.provideMerge(BunServices.layer));
 const Stores = Layer.mergeAll(MediaStore.layer, Ledger.layer).pipe(Layer.provideMerge(Platform));
 const Engines = Layer.mergeAll(Rewriter.layer, Shrinker.layer).pipe(Layer.provideMerge(Stores));
 const App = Pipeline.layer.pipe(Layer.provideMerge(Engines));
