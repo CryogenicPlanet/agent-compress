@@ -141,6 +141,29 @@ bun run bench
 - `status` counts files that share space at full size, so Antigravity uses less than it shows.
 - We haven't tested resuming shrunken chats in Pi or Antigravity.
 
+## Why is there no Linux version?
+
+We looked into it, and it isn't planned. `agent-compress` depends on two things macOS gives every file:
+compression that programs don't notice, and copies that share disk space. The filesystem behind most Linux
+machines, ext4, has neither.
+
+To see what that costs, we took 800 MB of real chats, with their media already moved out, and measured how much
+space they still needed on each filesystem:
+
+| Filesystem                    | Space still used |
+| ----------------------------- | ---------------: |
+| APFS (macOS)                  |              12% |
+| Btrfs (the default on Fedora) |              13% |
+| ext4 (the default on Ubuntu)  |             100% |
+
+Stand-ins are as long as the media they replace, so without compression they save nothing in a log. The way
+around that on ext4 is to turn old chats into `.zst` files. They'd be smaller still, at 8%, but `grep` and `jq`
+couldn't read them, and most agents couldn't resume them. Keeping your chats usable is the point, so we stopped
+there.
+
+Btrfs would work well, but few Linux users would benefit. If you're one of them, the macOS-specific code is
+nearly all in `src/platform`.
+
 ## Uninstalling
 
 ```sh
