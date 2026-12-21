@@ -1,9 +1,14 @@
 import { Context, Effect, Layer, Pool, type Scope } from "effect";
 import { IoError } from "../errors.ts";
+import type { CompressResult } from "./lzfse.ts";
 
-export type Reply =
-  | { readonly _tag: "Done"; readonly shrunk: boolean }
-  | { readonly _tag: "Failed"; readonly reason: string };
+export interface Request {
+  readonly source: string;
+  readonly target: string;
+  readonly beforeAllocated: number;
+}
+
+export type Reply = CompressResult | { readonly _tag: "Failed"; readonly reason: string };
 
 /** Beside this file in the repo, and beside the bundle once published. */
 const workerFile = new URL(
@@ -16,34 +21,40 @@ const startThread = Effect.acquireRelease(
   (thread) => Effect.sync(() => thread.terminate()),
 );
 
-const ask = (thread: Worker, path: string) =>
-  Effect.callback<boolean, IoError>((resume) => {
+const ask = (thread: Worker, request: Request) =>
+  Effect.callback<CompressResult, IoError>((resume) => {
     const fail = (cause: string) =>
-      resume(Effect.fail(new IoError({ operation: "compress", path, cause })));
+      resume(Effect.fail(new IoError({ operation: "compress", path: request.source, cause })));
     thread.onmessage = (event: MessageEvent<Reply>) =>
-      event.data._tag === "Done"
-        ? resume(Effect.succeed(event.data.shrunk))
-        : fail(event.data.reason);
+      event.data._tag === "Failed" ? fail(event.data.reason) : resume(Effect.succeed(event.data));
     thread.onerror = (event) => fail(event.message);
-    thread.postMessage(path);
+    thread.postMessage(request);
   });
 
-/** Runs macOS's own LZFSE compressor on several threads. */
+/** Runs macOS's own LZFSE compressor and byte-for-byte verification on several threads. */
 export class Compressor extends Context.Service<
   Compressor,
   {
-    /** Compresses staged files in place while the scope is open. False means it was not worth it. */
+    /** Compresses `source` into `target` and verifies every byte while the scope is open. */
     readonly start: (
       threads: number,
-    ) => Effect.Effect<(path: string) => Effect.Effect<boolean, IoError>, never, Scope.Scope>;
+    ) => Effect.Effect<
+      (
+        source: string,
+        target: string,
+        beforeAllocated: number,
+      ) => Effect.Effect<CompressResult, IoError>,
+      never,
+      Scope.Scope
+    >;
   }
 >()("agent-compress/Compressor") {
   static readonly layer = Layer.succeed(Compressor, {
     start: Effect.fn("Compressor.start")(function* (threads: number) {
       const pool = yield* Pool.make({ acquire: startThread, size: threads });
-      return (path: string) =>
+      return (source: string, target: string, beforeAllocated: number) =>
         Pool.get(pool).pipe(
-          Effect.flatMap((thread) => ask(thread, path)),
+          Effect.flatMap((thread) => ask(thread, { source, target, beforeAllocated })),
           Effect.scoped,
         );
     }),

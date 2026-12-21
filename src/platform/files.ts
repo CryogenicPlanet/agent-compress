@@ -150,6 +150,7 @@ const make = Effect.gen(function* () {
     );
 
   const exists = (path: string) => Effect.sync(() => fs.existsSync(path));
+  const remove = (path: string) => Effect.sync(() => fs.rmSync(path, { force: true }));
   const readText = (path: string) =>
     attempt("read", path, () => (fs.existsSync(path) ? fs.readFileSync(path, "utf8") : ""));
   const appendText = (path: string, text: string) =>
@@ -188,6 +189,7 @@ const make = Effect.gen(function* () {
     swap,
     copyDates,
     exists,
+    remove,
     readText,
     appendText,
     freeBytes,

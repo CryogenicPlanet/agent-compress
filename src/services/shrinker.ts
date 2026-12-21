@@ -29,15 +29,16 @@ const make = Effect.gen(function* () {
 
   /** Turn on transparent compression, on several threads. Paths, dates and contents stay the same. */
   const startCompressing = Effect.fn("Shrinker.startCompressing")(function* (threads: number) {
-    const compressInPlace = yield* compressor.start(threads);
+    const compressTo = yield* compressor.start(threads);
+    const stageDir = yield* files.stage;
+    const seq = { next: 0 };
     const compress = Effect.fn("Shrinker.compress")(function* (file: Found) {
       const before = yield* files.stat(file.path);
-      const copy = `${yield* files.stage}/copy`;
-      yield* files.clone(file.path, copy);
-      if (!(yield* compressInPlace(copy))) return 0;
-      const after = yield* files.stat(copy);
-      if (after.allocated >= before.allocated) return 0;
-      if (!(yield* files.same(file.path, copy))) {
+      const copy = `${stageDir}/${seq.next++}`;
+      yield* Effect.addFinalizer(() => files.remove(copy));
+      const result = yield* compressTo(file.path, copy, before.allocated);
+      if (result._tag === "Unchanged") return 0;
+      if (result._tag === "Mismatch") {
         return yield* new VerifyError({
           path: file.path,
           reason: "the compressed copy did not match",
@@ -45,7 +46,7 @@ const make = Effect.gen(function* () {
       }
       yield* files.copyDates(file.path, copy);
       yield* files.swap(copy, file.path, before);
-      return before.allocated - after.allocated;
+      return before.allocated - result.allocated;
     }, Effect.scoped);
     return (file: Found) => settle(file, compress(file));
   });
