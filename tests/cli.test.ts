@@ -180,3 +180,47 @@ test("multi-chunk logs and long single-line JSON entries round-trip byte for byt
   expect((await w.cli("restore", log)).out).toContain("put back 3 items");
   expect(fs.readFileSync(log).equals(before)).toBe(true);
 });
+
+test("creation dates and extended attributes survive every kind of change", async () => {
+  using w = makeWorld();
+  const [shot, clip] = [media("png", 90_000, 21), media("mp4", 200_000, 22)];
+  const db = w.path(`${AG}/conversations/c.db`);
+  writeChatDatabase(db, [field(5, clip)]);
+  const paths = [
+    db,
+    w.write(".codex/sessions/a.jsonl", line(shot)),
+    w.write(".pi/agent/logs/big.log", "the same line again\n".repeat(20_000)),
+    w.write(".pi/agent/logs/tiny.log", "ok\n"),
+    w.write(`${AG}/brain/c/clip.mp4`, clip),
+  ];
+  const day = (n: number) => 1_700_000_000 + n * 86_400;
+  paths.forEach((path, i) => {
+    // Setting an older modification date pulls the creation date back too.
+    fs.utimesSync(path, day(i), day(i));
+    fs.utimesSync(path, day(i) + 5_000, day(i) + 5_000);
+    Bun.spawnSync(["/usr/bin/xattr", "-w", "user.note", `note ${i}`, path]);
+  });
+  const facts = (path: string) => {
+    const s = fs.statSync(path, { bigint: true });
+    const note = Bun.spawnSync(["/usr/bin/xattr", "-p", "user.note", path]).stdout.toString();
+    return { born: s.birthtimeNs, modified: s.mtimeNs, size: s.size, note };
+  };
+  const before = paths.map(facts);
+  expect(before.every((f) => f.born < f.modified)).toBe(true);
+
+  const run = await w.cli("run");
+  expect(run.out).toContain("moved 2 items out of 2 chats");
+  expect(run.out).toContain("sharing: 1 duplicate media files");
+  expect(paths.map(facts)).toEqual(before);
+  await w.cli("restore", ...paths.slice(0, 2));
+  expect(paths.map(facts)).toEqual(before);
+});
+
+test("agents can keep writing to a file that was shrunk to nothing", async () => {
+  using w = makeWorld();
+  const log = w.write(".pi/agent/logs/tiny.log", "ok\n");
+  await w.cli("run");
+  expect(allocated(log)).toBe(0);
+  fs.appendFileSync(log, "more\n");
+  expect(fs.readFileSync(log, "utf8")).toBe("ok\nmore\n");
+});

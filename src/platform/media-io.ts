@@ -1,4 +1,3 @@
-import { dlopen, FFIType } from "bun:ffi";
 import { Effect, Result } from "effect";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
@@ -8,6 +7,7 @@ import { type Kind, MIN_BYTES, type Span } from "../core/media.ts";
 import { HEAD_BYTES, makePlaceholder, pointerIn } from "../core/placeholder.ts";
 import { findMedia } from "../core/protobuf.ts";
 import { ChangedError, describe, type FileError, IoError, VerifyError } from "../errors.ts";
+import { makeCopyMetadata } from "./metadata.ts";
 import { asBuffer, openDatabase, openDatabaseImmutable, type OpenDatabase } from "./sqlite.ts";
 
 export type Direction = "strip" | "restore";
@@ -52,7 +52,6 @@ const QUOTE = 0x22;
 const COMMA = 0x2c;
 const RBRACE = 0x7d;
 const RBRACKET = 0x5d;
-const AT_FDCWD = -2;
 
 /**
  * Find a safe split point in `view` that never splits inside a base64 image span or separates its
@@ -170,16 +169,9 @@ const makeLineReader = (fd: number, path: string, scratch: Buffer): LineReader =
   };
 };
 
-/** Opens libc `utimensat` and returns streaming, disk-verified media rewrite and scan helpers. */
+/** Returns streaming, disk-verified media rewrite and scan helpers. */
 export const makeMediaEngine = Effect.gen(function* () {
-  const { symbols: libc } = yield* attempt("load", "libSystem", () =>
-    dlopen("libSystem.B.dylib", {
-      utimensat: {
-        args: [FFIType.i32, FFIType.cstring, FFIType.ptr, FFIType.i32],
-        returns: FFIType.i32,
-      },
-    }),
-  );
+  const copyMetadata = yield* makeCopyMetadata;
   const createdDirs = new Set<string>();
   const seq = { next: 0 };
   const tag = randomBytes(4).toString("hex");
@@ -197,22 +189,6 @@ export const makeMediaEngine = Effect.gen(function* () {
       const s = fs.statSync(path, { bigint: true });
       return { size: Number(s.size), mtimeNs: s.mtimeNs };
     });
-
-  const copyDates = (from: string, to: string) =>
-    attempt("set dates", to, () => {
-      const s = fs.statSync(from, { bigint: true });
-      fs.chmodSync(to, Number(s.mode & 0o7777n));
-      const times = new BigInt64Array(
-        [s.atimeNs, s.mtimeNs].flatMap((ns) => [ns / 1_000_000_000n, ns % 1_000_000_000n]),
-      );
-      return libc.utimensat(AT_FDCWD, Buffer.from(`${to}\0`), times, 0);
-    }).pipe(
-      Effect.filterOrFail(
-        (status) => status === 0,
-        () => new IoError({ operation: "set dates", path: to, cause: "utimensat failed" }),
-      ),
-      Effect.asVoid,
-    );
 
   const swap = (replacement: string, path: string, expected: { size: number; mtimeNs: bigint }) =>
     Effect.gen(function* () {
@@ -434,7 +410,7 @@ export const makeMediaEngine = Effect.gen(function* () {
           reason: "the rewritten log did not match, kept the original",
         });
       }
-      yield* copyDates(path, copy);
+      yield* copyMetadata(path, copy);
       yield* swap(copy, path, before);
       return moved;
     }).pipe(Effect.scoped);
@@ -555,7 +531,7 @@ export const makeMediaEngine = Effect.gen(function* () {
         fs.fsyncSync(fd);
         fs.closeSync(fd);
       });
-      yield* copyDates(path, copy);
+      yield* copyMetadata(path, copy);
       yield* swap(copy, path, before);
       return moved;
     }).pipe(Effect.scoped);

@@ -4,8 +4,10 @@ This tool rewrites people's only copy of their chats. Being correct comes before
 
 ## Rules that protect data
 
-- Never edit an agent's file in place. Clone it into the staging folder, change the clone, prove it is
-  equivalent to the original, then swap it in with `Files.swap`, which refuses if the original changed.
+- Never edit an agent's file in place. Build the new version in the staging folder, prove it is equivalent to the
+  original by reading both back from disk, then swap it in only if the original hasn't changed.
+- A swap replaces the whole file, so call `copyMetadata` first. It keeps the dates (creation date included), mode,
+  ACL and extended attributes.
 - Store media before anything points to it, and sync it to disk first.
 - A placeholder is exactly as long as what it replaces. Codex keeps byte offsets into its logs in SQLite.
 - The pointer format (`agent-media:<sha256>`) and the store layout (`<ab>/<sha256>.<kind>`) are on disk in
@@ -27,7 +29,8 @@ This tool rewrites people's only copy of their chats. Being correct comes before
 `src/config.ts` alone reads the environment. Errors are `Data.TaggedError` values in `src/errors.ts`; there
 is no `try` or `throw`. `bun run invariants` checks all of this.
 
-`src/platform/compress-worker.ts` is a second entry point, run as a thread. `bun run build` bundles both into
+`src/platform/compress-worker.ts` is a second entry point, run as a thread. It compresses, rewrites, scans and
+verifies. `bun run build` bundles both entry points into
 `dist/`, which is all that gets published, so every package is a dev dependency.
 
 ## Before you finish

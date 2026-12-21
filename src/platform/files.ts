@@ -1,10 +1,10 @@
 import { Context, Effect, Layer, type Scope } from "effect";
-import { dlopen, FFIType } from "bun:ffi";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { AppConfig } from "../config.ts";
 import { AlreadyRunning, ChangedError, IoError } from "../errors.ts";
+import { makeCopyMetadata } from "./metadata.ts";
 
 // Effect's FileSystem has no copy-on-write clones, no nanosecond dates and no positional writes, and all three
 // matter here: clones make staging free, and exact dates let us notice an agent writing mid-way.
@@ -44,22 +44,8 @@ const syncAndClose = (fd: number) => {
 
 const CHUNK = 4 * 1024 * 1024;
 
-/** utimensat(2)'s "relative to the current directory", which absolute paths ignore. */
-const AT_FDCWD = -2;
-
 const make = Effect.gen(function* () {
-  // Node can only set dates as floating-point seconds, which loses the last few hundred nanoseconds.
-  const { symbols: libc } = yield* Effect.acquireRelease(
-    attempt("load", "libSystem", () =>
-      dlopen("libSystem.B.dylib", {
-        utimensat: {
-          args: [FFIType.i32, FFIType.cstring, FFIType.ptr, FFIType.i32],
-          returns: FFIType.i32,
-        },
-      }),
-    ),
-    (library) => Effect.sync(() => library.close()),
-  );
+  const copyMetadata = yield* makeCopyMetadata;
   const config = yield* AppConfig;
   const stageRoot = join(config.state, "stage");
 
@@ -133,23 +119,6 @@ const make = Effect.gen(function* () {
       yield* attempt("replace", path, () => fs.renameSync(replacement, path));
     });
 
-  /** Give `to` the exact mode and dates of `from`. */
-  const copyDates = (from: string, to: string) =>
-    attempt("set dates", to, () => {
-      const s = fs.statSync(from, { bigint: true });
-      fs.chmodSync(to, Number(s.mode & 0o7777n));
-      const times = new BigInt64Array(
-        [s.atimeNs, s.mtimeNs].flatMap((ns) => [ns / 1_000_000_000n, ns % 1_000_000_000n]),
-      );
-      return libc.utimensat(AT_FDCWD, Buffer.from(`${to}\0`), times, 0);
-    }).pipe(
-      Effect.filterOrFail(
-        (status) => status === 0,
-        () => new IoError({ operation: "set dates", path: to, cause: "utimensat failed" }),
-      ),
-      Effect.asVoid,
-    );
-
   const exists = (path: string) => Effect.sync(() => fs.existsSync(path));
   const remove = (path: string) => Effect.sync(() => fs.rmSync(path, { force: true }));
   const readText = (path: string) =>
@@ -188,7 +157,7 @@ const make = Effect.gen(function* () {
     sync,
     writeOnce,
     swap,
-    copyDates,
+    copyMetadata,
     exists,
     remove,
     readText,

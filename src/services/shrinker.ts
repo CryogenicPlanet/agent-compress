@@ -42,7 +42,7 @@ const make = Effect.gen(function* () {
           reason: "the compressed copy did not match",
         });
       }
-      yield* files.copyDates(file.path, copy);
+      yield* files.copyMetadata(file.path, copy);
       yield* files.swap(copy, file.path, before);
       return before.allocated - result.allocated;
     }, Effect.scoped);
@@ -60,7 +60,7 @@ const make = Effect.gen(function* () {
     const copy = `${yield* files.stage}/twin`;
     yield* files.clone(twin, copy);
     if (!(yield* files.same(file.path, copy))) return 0;
-    yield* files.copyDates(file.path, copy);
+    yield* files.copyMetadata(file.path, copy);
     yield* files.swap(copy, file.path, before);
     return before.allocated;
   }, Effect.scoped);
