@@ -19,9 +19,6 @@ much of it is video, which is already compressed. (Measured on December 20, 2026
 
 ## Getting started
 
-> **Not on npm yet.** Until the first release, clone this repo, run `bun install`, and use `bun src/main.ts` in
-> place of `bunx agent-compress`.
-
 You need macOS and [Bun](https://bun.sh). See what it would do, without changing anything:
 
 ```sh
