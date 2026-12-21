@@ -3,16 +3,15 @@ import { AppConfig } from "../config.ts";
 import type { Kind } from "../core/media.ts";
 import { VerifyError } from "../errors.ts";
 import { Files } from "../platform/files.ts";
+import { hashOf, storePathOf } from "../platform/media-io.ts";
 
-export const hashOf = (bytes: Buffer): string =>
-  new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+export { hashOf };
 
 const make = Effect.gen(function* () {
   const files = yield* Files;
   const { store } = yield* AppConfig;
 
-  const pathOf = (hash: string, kind: Kind): string =>
-    `${store}/${hash.slice(0, 2)}/${hash}.${kind}`;
+  const pathOf = (hash: string, kind: Kind): string => storePathOf(store, hash, kind);
 
   /** Store media once, however many chats contain it. */
   const save = Effect.fn("MediaStore.save")(function* (hash: string, kind: Kind, bytes: Buffer) {

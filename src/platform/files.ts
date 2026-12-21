@@ -1,5 +1,6 @@
 import { Context, Effect, Layer, type Scope } from "effect";
 import { dlopen, FFIType } from "bun:ffi";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { AppConfig } from "../config.ts";
@@ -115,7 +116,7 @@ const make = Effect.gen(function* () {
   const writeOnce = (path: string, bytes: Buffer) =>
     attempt("write", path, () => {
       fs.mkdirSync(dirname(path), { recursive: true });
-      const temporary = `${path}.${process.pid}.tmp`;
+      const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       const fd = fs.openSync(temporary, "w", 0o600);
       fs.writeSync(fd, bytes);
       syncAndClose(fd);

@@ -1,7 +1,7 @@
 import { Context, Effect, Layer, Result } from "effect";
 import { KINDS } from "../core/media.ts";
 import { type FileError, VerifyError } from "../errors.ts";
-import { Compressor } from "../platform/compressor.ts";
+import { Compressor, type WorkerPool } from "../platform/compressor.ts";
 import { Files } from "../platform/files.ts";
 import type { Found } from "../platform/tools.ts";
 import { hashOf, MediaStore } from "./media-store.ts";
@@ -27,16 +27,14 @@ const make = Effect.gen(function* () {
   const compressor = yield* Compressor;
   const store = yield* MediaStore;
 
-  /** Turn on transparent compression, on several threads. Paths, dates and contents stay the same. */
-  const startCompressing = Effect.fn("Shrinker.startCompressing")(function* (threads: number) {
-    const compressTo = yield* compressor.start(threads);
+  const makeCompressor = Effect.fn("Shrinker.makeCompressor")(function* (pool: WorkerPool) {
     const stageDir = yield* files.stage;
     const seq = { next: 0 };
     const compress = Effect.fn("Shrinker.compress")(function* (file: Found) {
       const before = yield* files.stat(file.path);
       const copy = `${stageDir}/${seq.next++}`;
       yield* Effect.addFinalizer(() => files.remove(copy));
-      const result = yield* compressTo(file.path, copy, before.allocated);
+      const result = yield* pool.compress(file.path, copy, before.allocated);
       if (result._tag === "Unchanged") return 0;
       if (result._tag === "Mismatch") {
         return yield* new VerifyError({
@@ -49,6 +47,11 @@ const make = Effect.gen(function* () {
       return before.allocated - result.allocated;
     }, Effect.scoped);
     return (file: Found) => settle(file, compress(file));
+  });
+
+  /** Turn on transparent compression, on several threads. Paths, dates and contents stay the same. */
+  const startCompressing = Effect.fn("Shrinker.startCompressing")(function* (threads: number) {
+    return yield* makeCompressor(yield* compressor.start(threads));
   });
 
   /** Make `file` share its disk blocks with an identical file. It stays a separate, editable file. */
@@ -86,7 +89,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return { startCompressing, deduplicate };
+  return { startCompressing, makeCompressor, deduplicate };
 });
 
 /** Saves disk space without changing what any program reads. */

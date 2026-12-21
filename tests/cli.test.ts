@@ -140,3 +140,22 @@ test("only one run at a time", async () => {
   expect(run.code).toBe(1);
   expect(run.out).toContain("another run is in progress");
 });
+
+test("multi-chunk logs and long single-line JSON entries round-trip byte for byte", async () => {
+  using w = makeWorld();
+  const [imgA, imgB] = [media("png", 250_000, 11), media("jpg", 250_000, 12)];
+  const b64A = imgA.toString("base64");
+  const b64B = imgB.toString("base64");
+  // Build a > 4 MB log with both multi-line chunks and a single > 2.5 MB JSON line spanning chunks.
+  const pad = "x".repeat(900_000);
+  const bigLine = `${JSON.stringify({ a: pad, img1: `data:image/png;base64,${b64A}`, b: pad, img2: `data:image/jpeg;base64,${b64B}`, c: pad })}\n`;
+  const multi = `${JSON.stringify({ pad })}\n`.repeat(3) + bigLine + line(imgA, "tail");
+  const log = w.write(".codex/sessions/2026/02/big.jsonl", multi);
+  const before = fs.readFileSync(log);
+
+  expect((await w.cli("run")).code).toBe(0);
+  expect(allocated(log)).toBeLessThan(before.length / 5);
+  expect((await w.cli("verify")).out).toContain("3 pointers), 0 broken");
+  expect((await w.cli("restore", log)).out).toContain("put back 3 items");
+  expect(fs.readFileSync(log).equals(before)).toBe(true);
+});

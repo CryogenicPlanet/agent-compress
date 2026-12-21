@@ -56,16 +56,14 @@ const rewriteEach = Effect.fn("rewriteEach")(function* (
   paths: ReadonlyArray<string>,
 ) {
   const rewriter = yield* Rewriter;
-  const results = yield* Effect.forEach(paths, (path) =>
-    Effect.gen(function* () {
-      const result = yield* Effect.result(rewriter.rewrite(direction, path));
-      const line = Result.isFailure(result)
-        ? `FAILED: ${describe(result.failure)}`
-        : `${direction === "strip" ? "moved out" : "put back"} ${result.success.count} items, ${formatBytes(result.success.bytes)}`;
-      yield* Console.log(`${line}: ${path}`);
-      return result;
-    }),
-  );
+  const results = yield* rewriter.rewriteBatch(direction, paths, 4);
+  yield* Effect.forEach(results, (result, i) => {
+    const path = paths[i] ?? "";
+    const line = Result.isFailure(result)
+      ? `FAILED: ${describe(result.failure)}`
+      : `${direction === "strip" ? "moved out" : "put back"} ${result.success.count} items, ${formatBytes(result.success.bytes)}`;
+    return Console.log(`${line}: ${path}`);
+  });
   const failed = results.filter(Result.isFailure).length;
   if (failed > 0)
     return yield* new CommandFailed({ message: `${failed} of ${paths.length} failed` });
