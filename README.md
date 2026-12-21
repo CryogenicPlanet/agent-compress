@@ -158,8 +158,8 @@ space they still needed on each filesystem:
 
 Stand-ins are as long as the media they replace, so without compression they save nothing in a log. The way
 around that on ext4 is to turn old chats into `.zst` files. They'd be smaller still, at 8%, but `grep` and `jq`
-couldn't read them, and most agents couldn't resume them. Keeping your chats usable is the point, so we stopped
-there.
+couldn't read them directly, and only Codex is known to open chats stored that way. Keeping your chats usable is
+the point, so we stopped there.
 
 Btrfs would work well, but few Linux users would benefit. If you're one of them, the macOS-specific code is
 nearly all in `src/platform`.
