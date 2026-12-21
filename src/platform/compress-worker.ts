@@ -4,11 +4,13 @@ import { describe, type FileError } from "../errors.ts";
 import type { Reply, Request, SerializedFileError } from "./compressor.ts";
 import { makeLzfseEngine } from "./lzfse.ts";
 import { makeMediaEngine } from "./media-io.ts";
+import { makeScanner } from "./scan.ts";
 
 declare const self: Worker;
 
 const lzfseEngine = Effect.runSync(Effect.cached(makeLzfseEngine));
 const mediaEngine = Effect.runSync(Effect.cached(makeMediaEngine));
+const scanner = Effect.runSync(Effect.cached(makeScanner));
 
 const serializeError = (error: FileError): SerializedFileError => {
   switch (error._tag) {
@@ -62,6 +64,13 @@ const handle = (request: Request): Effect.Effect<Reply> => {
         Effect.match({
           onFailure: (error): Reply => ({ _tag: "Failed", reason: describe(error) }),
           onSuccess: (broken): Reply => ({ _tag: "VerifiedMedia", broken }),
+        }),
+      );
+    case "Scan":
+      return Effect.flatMap(scanner, (scan) => scan(request.root, request.minBytes)).pipe(
+        Effect.match({
+          onFailure: (error): Reply => ({ _tag: "Failed", reason: describe(error) }),
+          onSuccess: (found): Reply => ({ _tag: "Scanned", found }),
         }),
       );
   }

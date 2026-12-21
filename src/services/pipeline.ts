@@ -3,7 +3,7 @@ import { AppConfig } from "../config.ts";
 import { AGENTS, type Role, roleOf } from "../core/agents.ts";
 import { MIN_BYTES } from "../core/media.ts";
 import { describe } from "../errors.ts";
-import { Compressor, type WorkerPool } from "../platform/compressor.ts";
+import { Compressor, DEFAULT_THREADS, type WorkerPool } from "../platform/compressor.ts";
 import { Files } from "../platform/files.ts";
 import type { MediaPointer } from "../platform/media-io.ts";
 import { type Found, Tools } from "../platform/tools.ts";
@@ -21,7 +21,6 @@ export interface RunOptions {
 
 /** Below this, sharing media is not worth a clone. */
 const MIN_SHARED = 65_536;
-const VERIFY_THREADS = 4;
 const VERIFY_BATCH = 64;
 
 export const formatBytes = (bytes: number): string =>
@@ -247,7 +246,7 @@ const make = Effect.gen(function* () {
     if (chats.length === 0) return { chats: 0, pointers: 0, unique: 0, broken: [] };
 
     const stageDir = yield* files.stage;
-    const workers = Math.min(VERIFY_THREADS, chats.length);
+    const workers = Math.min(DEFAULT_THREADS, chats.length);
     const pool = yield* compressor.start(workers);
     const pointers = yield* Effect.forEach(
       chats,

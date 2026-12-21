@@ -1,7 +1,12 @@
 import { Context, Effect, Layer, Pool, type Scope } from "effect";
+import { availableParallelism } from "node:os";
 import { ChangedError, type FileError, IoError, VerifyError } from "../errors.ts";
 import type { CompressResult } from "./lzfse.ts";
 import type { Direction, MediaPointer, Moved } from "./media-io.ts";
+import type { Found } from "./scan.ts";
+
+/** Default worker count: half the machine's logical cores, clamped to [2, 6] for gentle nightly load. */
+export const DEFAULT_THREADS = Math.min(6, Math.max(2, Math.floor(availableParallelism() / 2)));
 
 export type Request =
   | {
@@ -26,6 +31,11 @@ export type Request =
       readonly _tag: "VerifyMedia";
       readonly store: string;
       readonly items: ReadonlyArray<MediaPointer>;
+    }
+  | {
+      readonly _tag: "Scan";
+      readonly root: string;
+      readonly minBytes: number;
     };
 
 export type SerializedFileError =
@@ -43,6 +53,7 @@ export type Reply =
   | { readonly _tag: "Rewritten"; readonly moved: Moved }
   | { readonly _tag: "PointersReply"; readonly pointers: ReadonlyArray<MediaPointer> }
   | { readonly _tag: "VerifiedMedia"; readonly broken: ReadonlyArray<string> }
+  | { readonly _tag: "Scanned"; readonly found: ReadonlyArray<Found> }
   | { readonly _tag: "FileFailed"; readonly error: SerializedFileError }
   | { readonly _tag: "Failed"; readonly reason: string };
 
@@ -66,6 +77,7 @@ export interface WorkerPool {
     store: string,
     items: ReadonlyArray<MediaPointer>,
   ) => Effect.Effect<ReadonlyArray<string>, IoError>;
+  readonly scan: (root: string, minBytes: number) => Effect.Effect<ReadonlyArray<Found>, IoError>;
 }
 
 const deserializeError = (error: SerializedFileError): FileError => {
@@ -166,6 +178,20 @@ export class Compressor extends Context.Service<
                     new IoError({
                       operation: "verify",
                       path: store,
+                      cause: reply._tag === "Failed" ? reply.reason : "unexpected worker reply",
+                    }),
+                  ),
+            ),
+          ),
+        scan: (root, minBytes) =>
+          run({ _tag: "Scan", root, minBytes }, "scan", root).pipe(
+            Effect.flatMap((reply) =>
+              reply._tag === "Scanned"
+                ? Effect.succeed(reply.found)
+                : Effect.fail(
+                    new IoError({
+                      operation: "scan",
+                      path: root,
                       cause: reply._tag === "Failed" ? reply.reason : "unexpected worker reply",
                     }),
                   ),
