@@ -4,13 +4,11 @@
   "workspaces": {
     "": {
       "name": "agent-compress",
-      "dependencies": {
-        "@effect/platform-bun": "4.0.0-rc.113",
-        "effect": "4.0.0-rc.113",
-      },
       "devDependencies": {
+        "@effect/platform-bun": "4.0.0-rc.113",
         "@effect/tsgo": "0.44.0",
         "bun-types": "1.4.2",
+        "effect": "4.0.0-rc.113",
         "oxlint": "1.82.0",
         "oxlint-tsgolint": "7.0.2001",
         "typescript": "7.0.2",

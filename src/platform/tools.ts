@@ -62,19 +62,7 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  /**
-   * Compress every file under a directory in place, skipping those that would shrink less than 10%.
-   * -n turns off afsctool's own check, because the caller compares every byte.
-   */
-  const compressFolder = (dir: string, threads: number) =>
-    output("afsctool", ["-c", "-n", "-T", "LZFSE", "-s", "10", `-J${threads}`, dir]);
-
-  const hasCompressor = output("/usr/bin/which", ["afsctool"]).pipe(
-    Effect.map((path) => path.trim() !== ""),
-    Effect.orElseSucceed(() => false),
-  );
-
-  return { scan, openPaths, compressFolder, hasCompressor };
+  return { scan, openPaths };
 });
 
 /** The macOS command-line tools we lean on. */

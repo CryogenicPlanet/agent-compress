@@ -20,27 +20,10 @@ export interface RunOptions {
 const MIN_TEXT = 16_384;
 /** Below this, sharing media is not worth a clone. */
 const MIN_SHARED = 65_536;
-const BATCH_FILES = 256;
-const BATCH_BYTES = 256e6;
 
 export const formatBytes = (bytes: number): string =>
   bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
 
-const batchesOf = (files: ReadonlyArray<Found>): ReadonlyArray<ReadonlyArray<Found>> => {
-  const batches: Array<Array<Found>> = [];
-  const room = { files: 0, bytes: 0 };
-  for (const file of files) {
-    if (room.files === 0 || room.bytes < file.size) {
-      batches.push([]);
-      room.files = BATCH_FILES;
-      room.bytes = BATCH_BYTES;
-    }
-    batches.at(-1)?.push(file);
-    room.files -= 1;
-    room.bytes -= file.size;
-  }
-  return batches;
-};
 const sumOf = (files: ReadonlyArray<Found>): number =>
   files.reduce((sum, f) => sum + f.allocated, 0);
 
@@ -138,24 +121,22 @@ const make = Effect.gen(function* () {
     text: ReadonlyArray<Found>,
     threads: number,
   ) {
-    const outcomes = yield* Effect.forEach(
-      batchesOf(text),
-      Effect.fn(function* (batch) {
-        const done = yield* shrinker.compress(batch, threads);
-        yield* reportFailures(done);
+    const compress = yield* shrinker.startCompressing(threads);
+    // Biggest first, so that one large chat is not left running alone at the end.
+    const largestFirst = text.toSorted((a, b) => b.size - a.size);
+    const all = yield* Effect.forEach(
+      largestFirst,
+      Effect.fn(function* (file) {
+        const outcome = yield* compress(file);
+        yield* reportFailures([outcome]);
         // Files that did not shrink would otherwise be retried every night.
-        yield* ledger.record(
-          "compress",
-          done.flatMap((o) => (o._tag === "Unchanged" ? [o.file] : [])),
-        );
-        return done;
+        if (outcome._tag === "Unchanged") yield* ledger.record("compress", [file]);
+        return outcome;
       }),
-      // afsctool spends one thread per file, so overlapping batches keeps a big chat from stalling the rest.
-      { concurrency: 4 },
+      { concurrency: threads },
     );
-    const all = outcomes.flat();
     yield* say(`compression: ${shrunk(all)} files, ${formatBytes(savedBy(all))}`);
-  });
+  }, Effect.scoped);
 
   const run = Effect.fn("Pipeline.run")(function* (options: RunOptions) {
     yield* files.lock;

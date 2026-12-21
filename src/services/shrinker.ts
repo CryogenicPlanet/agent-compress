@@ -1,8 +1,9 @@
 import { Context, Effect, Layer, Result } from "effect";
 import { KINDS } from "../core/media.ts";
 import { type FileError, VerifyError } from "../errors.ts";
+import { Compressor } from "../platform/compressor.ts";
 import { Files } from "../platform/files.ts";
-import { type Found, Tools } from "../platform/tools.ts";
+import type { Found } from "../platform/tools.ts";
 import { hashOf, MediaStore } from "./media-store.ts";
 
 /** What happened to one file. */
@@ -23,47 +24,31 @@ const settle = (file: Found, work: Effect.Effect<number, FileError>): Effect.Eff
 
 const make = Effect.gen(function* () {
   const files = yield* Files;
-  const tools = yield* Tools;
+  const compressor = yield* Compressor;
   const store = yield* MediaStore;
 
-  /** Turn on transparent compression for a batch of files. Paths, dates and contents stay the same. */
-  const compress = Effect.fn("Shrinker.compress")(function* (
-    batch: ReadonlyArray<Found>,
-    threads: number,
-  ) {
-    const dir = yield* files.stage;
-    const staged = yield* Effect.forEach(batch, (file, i) =>
-      Effect.gen(function* () {
-        const before = yield* files.stat(file.path);
-        yield* files.clone(file.path, `${dir}/${i}`);
-        return before;
-      }).pipe(Effect.result),
-    );
-    yield* tools.compressFolder(dir, threads);
-    return yield* Effect.forEach(batch, (file, i) =>
-      settle(
-        file,
-        Effect.gen(function* () {
-          const copy = `${dir}/${i}`;
-          const staging = staged[i];
-          if (staging === undefined) return 0;
-          const before = yield* Effect.fromResult(staging);
-          const after = yield* files.stat(copy);
-          if (after.allocated >= before.allocated) return 0;
-          if (!(yield* files.same(file.path, copy))) {
-            return yield* new VerifyError({
-              path: file.path,
-              reason: "the compressed copy did not match",
-            });
-          }
-          // afsctool rounds dates.
-          yield* files.copyDates(file.path, copy);
-          yield* files.swap(copy, file.path, before);
-          return before.allocated - after.allocated;
-        }),
-      ),
-    );
-  }, Effect.scoped);
+  /** Turn on transparent compression, on several threads. Paths, dates and contents stay the same. */
+  const startCompressing = Effect.fn("Shrinker.startCompressing")(function* (threads: number) {
+    const compressInPlace = yield* compressor.start(threads);
+    const compress = Effect.fn("Shrinker.compress")(function* (file: Found) {
+      const before = yield* files.stat(file.path);
+      const copy = `${yield* files.stage}/copy`;
+      yield* files.clone(file.path, copy);
+      if (!(yield* compressInPlace(copy))) return 0;
+      const after = yield* files.stat(copy);
+      if (after.allocated >= before.allocated) return 0;
+      if (!(yield* files.same(file.path, copy))) {
+        return yield* new VerifyError({
+          path: file.path,
+          reason: "the compressed copy did not match",
+        });
+      }
+      yield* files.copyDates(file.path, copy);
+      yield* files.swap(copy, file.path, before);
+      return before.allocated - after.allocated;
+    }, Effect.scoped);
+    return (file: Found) => settle(file, compress(file));
+  });
 
   /** Make `file` share its disk blocks with an identical file. It stays a separate, editable file. */
   const share = Effect.fn("Shrinker.share")(function* (file: Found, twin: string) {
@@ -100,7 +85,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return { compress, deduplicate };
+  return { startCompressing, deduplicate };
 });
 
 /** Saves disk space without changing what any program reads. */

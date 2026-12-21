@@ -2,9 +2,12 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Console, Data, Effect, Layer, Result } from "effect";
 import { Argument, Command, Flag } from "effect/unstable/cli";
+import { version } from "../package.json" with { type: "json" };
 import { AppConfig } from "./config.ts";
 import { describe } from "./errors.ts";
+import { Compressor } from "./platform/compressor.ts";
 import { Files } from "./platform/files.ts";
+import { Nightly } from "./platform/nightly.ts";
 import { Tools } from "./platform/tools.ts";
 import { Ledger } from "./services/ledger.ts";
 import { MediaStore } from "./services/media-store.ts";
@@ -44,9 +47,6 @@ const run = Command.make(
     ),
   },
   Effect.fn(function* (options) {
-    if (!options.dryRun && !(yield* (yield* Tools).hasCompressor)) {
-      return yield* new CommandFailed({ message: "afsctool is missing: brew install afsctool" });
-    }
     yield* (yield* Pipeline).run(options);
   }),
 ).pipe(Command.withDescription("Shrink every idle chat (this is the nightly job)"));
@@ -124,12 +124,31 @@ const verify = Command.make(
   }),
 ).pipe(Command.withDescription("Check that every placeholder can still be restored"));
 
+const setup = Command.make(
+  "setup",
+  {
+    remove: Flag.Boolean("remove").pipe(
+      Flag.withDescription("Uninstall, leaving your chats and their media as they are"),
+      Flag.withDefault(false),
+    ),
+  },
+  Effect.fn(function* ({ remove }) {
+    const nightly = yield* Nightly;
+    if (remove) {
+      yield* nightly.remove();
+      return yield* Console.log("Removed. Your chats still work, and their media is still stored.");
+    }
+    const { command, log } = yield* nightly.install();
+    yield* Console.log(`Installed ${command}\nRuns every night at 04:30, logging to ${log}`);
+  }),
+).pipe(Command.withDescription("Install the command and the nightly job"));
+
 const cli = Command.make("agent-compress").pipe(
   Command.withDescription("Keep every AI agent chat, at a fraction of the disk space"),
-  Command.withSubcommands([run, strip, restore, media, status, verify]),
+  Command.withSubcommands([setup, run, strip, restore, media, status, verify]),
 );
 
-const Platform = Layer.mergeAll(Files.layer, Tools.layer).pipe(
+const Platform = Layer.mergeAll(Files.layer, Tools.layer, Compressor.layer, Nightly.layer).pipe(
   Layer.provideMerge(AppConfig.layer),
   Layer.provideMerge(BunServices.layer),
 );
@@ -137,7 +156,7 @@ const Stores = Layer.mergeAll(MediaStore.layer, Ledger.layer).pipe(Layer.provide
 const Engines = Layer.mergeAll(Rewriter.layer, Shrinker.layer).pipe(Layer.provideMerge(Stores));
 const App = Pipeline.layer.pipe(Layer.provideMerge(Engines));
 
-Command.run(cli, { version: "0.1.0" }).pipe(
+Command.run(cli, { version }).pipe(
   Effect.catchTags({
     CommandFailed: (e) => exitWith(e.message),
     AlreadyRunning: () => exitWith("another run is in progress"),

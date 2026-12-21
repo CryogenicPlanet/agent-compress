@@ -19,14 +19,17 @@ much of it is video, which is already compressed. (Measured on December 20, 2026
 
 ## Getting started
 
-You need macOS, [Bun](https://bun.sh), and `afsctool`. From a checkout of this repo:
+You need macOS and [Bun](https://bun.sh). See what it would do, without changing anything:
 
 ```sh
-brew install afsctool
-bun install
-bun run setup                  # adds the command and a nightly 04:30 job
-agent-compress run --dry-run   # shows what would happen
-agent-compress run             # does it now
+bunx agent-compress run --dry-run
+```
+
+Then install the command and a job that runs every night at 04:30:
+
+```sh
+bunx agent-compress setup
+agent-compress run   # optional: don't wait for tonight
 ```
 
 That's it! From here on it runs by itself, and only touches chats you haven't used for seven days.
@@ -35,6 +38,7 @@ That's it! From here on it runs by itself, and only touches chats you haven't us
 
 | Command                            | What it does                                        |
 | ---------------------------------- | --------------------------------------------------- |
+| `agent-compress setup`             | Installs or updates the command and nightly job.    |
 | `agent-compress run`               | Shrinks every idle chat. The nightly job runs this. |
 | `agent-compress status`            | Shows how much space each agent uses.               |
 | `agent-compress verify`            | Checks that every image and clip can be restored.   |
@@ -83,7 +87,7 @@ Each run does four things:
    extra space.
 3. **Shares duplicate files.** Antigravity also keeps the clips it watched in a working folder. Identical files
    become copy-on-write clones, which are separate files that share the same space on disk.
-4. **Compresses the text** with macOS's built-in LZFSE compression.
+4. **Compresses the text** with the LZFSE compressor built into macOS, so there's nothing else to install.
 
 ### Why do stand-ins keep the original size?
 
@@ -109,17 +113,18 @@ these checks:
 
 ## Performance
 
-These numbers come from 334 real chats (3.9 GB) across all four agents, on a Mac with 12 performance cores that
+These numbers come from 334 real chats (3.8 GB) across all four agents, on a Mac with 12 performance cores that
 was busy with other work:
 
 | Command                         |   Time | Peak memory |
 | ------------------------------- | -----: | ----------: |
-| `run`, first time               | 16.9 s |      1.7 GB |
+| `run`, first time               | 15.4 s |      1.4 GB |
 | `run`, nothing new to do        |  0.6 s |      0.1 GB |
 | `restore`, every chat           |  7.1 s |      1.6 GB |
 | `--version` (startup time only) | 0.09 s |             |
 
-The first run works through 231 MB per second. You can measure your own chats, using temporary copies:
+The first run works through 250 MB per second. From a checkout, you can measure your own chats using
+temporary copies:
 
 ```sh
 bun run bench
@@ -136,7 +141,7 @@ bun run bench
 ## Uninstalling
 
 ```sh
-bun run setup --remove
+agent-compress setup --remove
 ```
 
 This removes the command and the nightly job. Your chats keep working, and the media store stays in place.
@@ -144,7 +149,9 @@ This removes the command and the nightly job. Your chats keep working, and the m
 ## Development
 
 ```sh
-bun run check   # formatting, lint, types, layer rules, and tests
+bun install
+bun src/main.ts setup   # runs the nightly job from your checkout
+bun run check           # formatting, lint, types, layer rules, and tests
 ```
 
 The code is TypeScript with [Effect](https://effect.website) v4. Read [the contributor guide](AGENTS.md) before
