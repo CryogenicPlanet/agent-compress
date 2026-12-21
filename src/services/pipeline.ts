@@ -81,6 +81,7 @@ const make = Effect.gen(function* () {
     outcomes.flatMap((o) => (o._tag === "Failed" ? [] : [o.file]));
 
   const moveMedia = Effect.fn("Pipeline.moveMedia")(function* (chats: ReadonlyArray<Found>) {
+    const rewritten = new Set<string>();
     const results = yield* Effect.forEach(chats, (file) =>
       Effect.gen(function* () {
         const result = yield* Effect.result(rewriter.rewrite("strip", file.path));
@@ -90,17 +91,23 @@ const make = Effect.gen(function* () {
         }
         // Size and date survive a rewrite, so the scan's identity still describes the file.
         yield* ledger.record("media", [file]);
+        if (result.success.count > 0) rewritten.add(file.path);
         return result.success.count;
       }),
     );
     const moved = results.reduce((a, b) => a + b, 0);
     yield* say(`media: moved ${moved} items out of ${results.filter((n) => n > 0).length} chats`);
+    return rewritten as ReadonlySet<string>;
   });
 
   const shareMedia = Effect.fn("Pipeline.shareMedia")(function* (
     media: ReadonlyArray<Found>,
     isDone: (file: Found) => boolean,
   ) {
+    if (!media.some((f) => !isDone(f))) {
+      yield* say(`sharing: 0 duplicate media files, ${formatBytes(0)}`);
+      return;
+    }
     const stored = yield* tools.scan(yield* Effect.filter([store.root], files.exists), MIN_SHARED);
     const storedSizes = new Set(stored.map((f) => f.size));
     const bySize = Map.groupBy(media, (f) => f.size);
@@ -121,6 +128,10 @@ const make = Effect.gen(function* () {
     text: ReadonlyArray<Found>,
     threads: number,
   ) {
+    if (text.length === 0) {
+      yield* say(`compression: 0 files, ${formatBytes(0)}`);
+      return;
+    }
     const compress = yield* shrinker.startCompressing(threads);
     // Biggest first, so that one large chat is not left running alone at the end.
     const largestFirst = text.toSorted((a, b) => b.size - a.size);
@@ -149,15 +160,27 @@ const make = Effect.gen(function* () {
       withRole(from, "log", "database", "text").filter(
         (f) => f.size >= MIN_TEXT && !f.compressed && !seen.has("compress", f),
       );
+    const initialCompress = toCompress(found);
     yield* say(
       `${found.length} idle files: ${chats.length} chats to check for media, ` +
-        `${toCompress(found).length} files (${formatBytes(sumOf(toCompress(found)))}) to compress`,
+        `${initialCompress.length} files (${formatBytes(sumOf(initialCompress))}) to compress`,
     );
     if (options.dryRun) return;
-    yield* moveMedia(chats);
+    const rewritten = yield* moveMedia(chats);
     yield* shareMedia(media, (f) => seen.has("dedupe", f));
-    // Rewriting a chat undoes its compression, so look again.
-    yield* compressText(toCompress(yield* idle(options.days)), options.threads);
+    // Rewriting a chat undoes its compression, so mark those uncompressed without rescanning disk.
+    const afterMedia =
+      rewritten.size === 0
+        ? found
+        : found.map((f) => (rewritten.has(f.path) ? { ...f, compressed: false } : f));
+    const candidates = toCompress(afterMedia);
+    const open =
+      chats.length > 0 && candidates.length > 0 ? yield* tools.openPaths : new Set<string>();
+    const ready =
+      open.size === 0
+        ? candidates
+        : candidates.filter((f) => !open.has(f.path) && !open.has(`${f.path}-wal`));
+    yield* compressText(ready, options.threads);
     const freeAfter = yield* files.freeBytes;
     yield* say(
       `done: ${formatBytes(freeAfter)} free, ${formatBytes(freeAfter - freeBefore)} more than before`,
