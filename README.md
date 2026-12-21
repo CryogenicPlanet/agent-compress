@@ -113,17 +113,18 @@ these checks:
 
 ## Performance
 
-These numbers come from 334 real chats (3.8 GB) across all four agents, on a Mac with 12 performance cores that
+These numbers come from 334 real chats (3.9 GB) across all four agents, on a Mac with 12 performance cores that
 was busy with other work:
 
 | Command                         |   Time | Peak memory |
 | ------------------------------- | -----: | ----------: |
-| `run`, first time               | 15.4 s |      1.4 GB |
+| `run`, first time               |  6.1 s |      1.4 GB |
 | `run`, nothing new to do        |  0.6 s |      0.1 GB |
-| `restore`, every chat           |  7.1 s |      1.6 GB |
-| `--version` (startup time only) | 0.09 s |             |
+| `verify`, every chat            |  0.4 s |      0.6 GB |
+| `restore`, every chat           |  1.7 s |      1.2 GB |
+| `--version` (startup time only) | 0.08 s |             |
 
-The first run works through 250 MB per second. From a checkout, you can measure your own chats using
+The first run works through about 640 MB per second. From a checkout, you can measure your own chats using
 temporary copies:
 
 ```sh
@@ -133,7 +134,7 @@ bun run bench
 ## Limits
 
 - Only PNG, JPEG, MP4, and MP3 media moves out. Other formats stay in the chat.
-- Each chat is loaded into memory whole. A 2.5 GB log needed 2.7 GB.
+- JSONL logs stream in ~2 MB chunks; chat databases still read one media blob at a time.
 - Codex compresses its oldest chats itself, as `.jsonl.zst`. `status` counts these, but `run` skips them.
 - `status` counts files that share space at full size, so Antigravity uses less than it shows.
 - We haven't tested resuming shrunken chats in Pi or Antigravity.
