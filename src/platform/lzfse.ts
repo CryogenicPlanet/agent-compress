@@ -1,7 +1,19 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { Effect } from "effect";
 import * as fs from "node:fs";
-import { attribute, BLOCK_BYTES, offsetTable, tableBytes } from "../core/decmpfs.ts";
+import { deflateSync } from "node:zlib";
+import {
+  attribute,
+  BLOCK_BYTES,
+  INLINE_MAX_BYTES,
+  INLINE_RAW_MAX_BYTES,
+  INLINE_ZERO_BLOCK_BYTES,
+  inlineLzfseAttribute,
+  inlineRawAttribute,
+  inlineZlibAttribute,
+  offsetTable,
+  tableBytes,
+} from "../core/decmpfs.ts";
 import { IoError } from "../errors.ts";
 
 /** COMPRESSION_LZFSE from compression.h. */
@@ -10,6 +22,7 @@ const LZFSE = 0x801;
 const SHOW_COMPRESSION = 0x20;
 /** UF_COMPRESSED from sys/stat.h. */
 const UF_COMPRESSED = 0x20;
+const APFS_BLOCK = 4_096;
 
 /** Data that will not compress grows by a few bytes. */
 const ENCODED_BYTES = BLOCK_BYTES + 1_024;
@@ -99,14 +112,60 @@ export const makeLzfseEngine = Effect.gen(function* () {
     }).pipe(Effect.scoped);
 
   /**
+   * Build an inline com.apple.decmpfs attribute for a <= 64 KB file when it saves APFS blocks.
+   * Returns `undefined` when inline storage will not fit (caller may still try resource fork if > 1 block)
+   * or `"skip"` when a 1-block file cannot fit in <= 128 B (so no compression can save blocks on APFS).
+   */
+  const tryInline = (bytes: Buffer, beforeAllocated: number): Buffer | "skip" | undefined => {
+    const size = bytes.length;
+    if (size === 0) return "skip";
+    if (size <= INLINE_RAW_MAX_BYTES) return inlineRawAttribute(bytes);
+    const written = Number(
+      library.compression_encode_buffer(output, ENCODED_BYTES, bytes, size, scratch, LZFSE),
+    );
+    const attrSize = 16 + written;
+    if (written > 0 && attrSize <= INLINE_ZERO_BLOCK_BYTES) {
+      return inlineLzfseAttribute(size, output.subarray(0, written));
+    }
+    // ZLIB has a smaller header than LZFSE and can pull <= 16 KB files under APFS's 128 B zero-block threshold.
+    if (size <= 16_384) {
+      const z = deflateSync(bytes, { level: 6 });
+      if (16 + z.length <= INLINE_ZERO_BLOCK_BYTES) return inlineZlibAttribute(size, z);
+    }
+    if (beforeAllocated <= APFS_BLOCK) return "skip";
+    if (written > 0 && attrSize <= INLINE_MAX_BYTES) {
+      return inlineLzfseAttribute(size, output.subarray(0, written));
+    }
+    return undefined;
+  };
+
+  /**
    * Swap a file's contents for a compressed version that macOS expands on every read. Only for staged copies:
    * a crash half way would leave the file unusable. Returns false, with the contents as they were, if it
    * would not shrink enough.
    */
   const compressInPlace = Effect.fn("compressInPlace")(function* (path: string) {
     const file = yield* open(path, "r+");
+    const st = yield* attempt("stat", path, () => fs.fstatSync(file, { bigint: true }));
+    const size = Number(st.size);
+    const beforeAllocated = Number(st.blocks) * 512;
+
+    if (size <= BLOCK_BYTES) {
+      const read = yield* attempt("read", path, () => fs.readSync(file, input, 0, size, 0));
+      const inline = tryInline(input.subarray(0, read), beforeAllocated);
+      if (inline === "skip") return false;
+      if (inline !== undefined) {
+        yield* check("mark as compressed", path, () =>
+          system.fsetxattr(file, DECMPFS_NAME, inline, inline.length, 0, SHOW_COMPRESSION),
+        );
+        yield* attempt("truncate", path, () => fs.ftruncateSync(file, 0));
+        yield* check("mark as compressed", path, () => system.fchflags(file, UF_COMPRESSED));
+        yield* attempt("sync", path, () => fs.fsyncSync(file));
+        return true;
+      }
+    }
+
     const fork = yield* open(`${path}/..namedfork/rsrc`, "w");
-    const { size } = yield* attempt("stat", path, () => fs.fstatSync(file));
     const offsets = [tableBytes(size)];
     const limit = Math.min(size * WORTHWHILE, MAX_FORK_BYTES);
 
@@ -146,6 +205,23 @@ export const makeLzfseEngine = Effect.gen(function* () {
     const wrote = yield* Effect.gen(function* () {
       const src = yield* open(source, "r");
       const { size } = yield* attempt("stat", source, () => fs.fstatSync(src));
+      if (size === 0 || beforeAllocated === 0) return false;
+
+      if (size <= BLOCK_BYTES) {
+        const read = yield* attempt("read", source, () => fs.readSync(src, input, 0, size, 0));
+        const inline = tryInline(input.subarray(0, read), beforeAllocated);
+        if (inline === "skip") return false;
+        if (inline !== undefined) {
+          const dst = yield* open(target, "w", 0o600);
+          yield* check("mark as compressed", target, () =>
+            system.fsetxattr(dst, DECMPFS_NAME, inline, inline.length, 0, SHOW_COMPRESSION),
+          );
+          yield* check("mark as compressed", target, () => system.fchflags(dst, UF_COMPRESSED));
+          yield* attempt("sync", target, () => fs.fsyncSync(dst));
+          return true;
+        }
+      }
+
       const dst = yield* open(target, "w+", 0o600);
       const fork = yield* open(`${target}/..namedfork/rsrc`, "w");
       const offsets = [tableBytes(size)];

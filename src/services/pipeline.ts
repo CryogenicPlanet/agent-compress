@@ -1,6 +1,7 @@
 import { Clock, Console, Context, DateTime, Effect, Layer, Result } from "effect";
 import { AppConfig } from "../config.ts";
 import { AGENTS, type Role, roleOf } from "../core/agents.ts";
+import { MIN_BYTES } from "../core/media.ts";
 import { describe } from "../errors.ts";
 import { Compressor, type WorkerPool } from "../platform/compressor.ts";
 import { Files } from "../platform/files.ts";
@@ -18,8 +19,6 @@ export interface RunOptions {
   readonly threads: number;
 }
 
-/** Below this, compression saves at most a block or two. */
-const MIN_TEXT = 16_384;
 /** Below this, sharing media is not worth a clone. */
 const MIN_SHARED = 65_536;
 const VERIFY_THREADS = 4;
@@ -57,7 +56,7 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const cutoff = now / 1000 - days * 86_400;
     const [open, found] = yield* Effect.all(
-      [tools.openPaths, tools.scan(yield* rootsOf(allRoots), 4_096)],
+      [tools.openPaths, tools.scan(yield* rootsOf(allRoots), 1)],
       { concurrency: 2 },
     );
     return found.filter(
@@ -164,11 +163,14 @@ const make = Effect.gen(function* () {
       Effect.fn(function* (file) {
         const outcome = yield* compress(file);
         yield* reportFailures([outcome]);
-        // Files that did not shrink would otherwise be retried every night.
-        if (outcome._tag === "Unchanged") yield* ledger.record("compress", [file]);
         return outcome;
       }),
       { concurrency: threads },
+    );
+    // Files that did not shrink would otherwise be retried every night.
+    yield* ledger.record(
+      "compress",
+      all.flatMap((o) => (o._tag === "Unchanged" ? [o.file] : [])),
     );
     yield* say(`compression: ${shrunk(all)} files, ${formatBytes(savedBy(all))}`);
   }, Effect.scoped);
@@ -178,11 +180,13 @@ const make = Effect.gen(function* () {
     const seen = yield* ledger.load;
     const freeBefore = yield* files.freeBytes;
     const found = yield* idle(options.days);
-    const chats = withRole(found, "log", "database").filter((f) => !seen.has("media", f));
+    const chats = withRole(found, "log", "database").filter(
+      (f) => f.size >= MIN_BYTES && !seen.has("media", f),
+    );
     const media = withRole(found, "media").filter((f) => f.size >= MIN_SHARED);
     const toCompress = (from: ReadonlyArray<Found>) =>
       withRole(from, "log", "database", "text").filter(
-        (f) => f.size >= MIN_TEXT && !f.compressed && !seen.has("compress", f),
+        (f) => f.allocated > 0 && !f.compressed && !seen.has("compress", f),
       );
     const initialCompress = toCompress(found);
     yield* say(

@@ -141,6 +141,27 @@ test("only one run at a time", async () => {
   expect(run.out).toContain("another run is in progress");
 });
 
+test("small files and Pi exit codes shrink inline to zero or one APFS block", async () => {
+  using w = makeWorld();
+  const exit = w.write(".pi/agent/logs/cmd.exit", "0\n");
+  const smallLog = w.write(".pi/agent/logs/small.log", "ok\n".repeat(400));
+  const medLog = w.write(".pi/agent/logs/med.log", '{"msg":"repeated text"}\n'.repeat(400));
+  const [exitBefore, smallBefore, medBefore] = [
+    fs.readFileSync(exit),
+    fs.readFileSync(smallLog),
+    fs.readFileSync(medLog),
+  ];
+
+  expect((await w.cli("run")).code).toBe(0);
+  expect(allocated(exit)).toBe(0);
+  expect(allocated(smallLog)).toBe(0);
+  expect(allocated(medLog)).toBeLessThanOrEqual(4_096);
+  expect(fs.readFileSync(exit).equals(exitBefore)).toBe(true);
+  expect(fs.readFileSync(smallLog).equals(smallBefore)).toBe(true);
+  expect(fs.readFileSync(medLog).equals(medBefore)).toBe(true);
+  expect((await w.cli("run")).out).toContain("0 files (0.0 MB) to compress");
+});
+
 test("multi-chunk logs and long single-line JSON entries round-trip byte for byte", async () => {
   using w = makeWorld();
   const [imgA, imgB] = [media("png", 250_000, 11), media("jpg", 250_000, 12)];
