@@ -1,0 +1,142 @@
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
+import { AG, dump, field, makeWorld, media, writeChatDatabase } from "./fixtures.ts";
+
+setDefaultTimeout(30_000);
+
+const line = (image: Buffer, text = "look") =>
+  `${JSON.stringify({ text, image_url: `data:image/png;base64,${image.toString("base64")}` })}\n`;
+const stored = (dir: string) =>
+  fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile());
+const allocated = (path: string) => fs.statSync(path).blocks * 512;
+const identity = (path: string) => {
+  const s = fs.statSync(path, { bigint: true });
+  return { size: s.size, mtime: s.mtimeNs, mode: s.mode };
+};
+
+test("logs shrink, stay valid JSON and come back byte for byte", async () => {
+  using w = makeWorld();
+  const shot = media("png", 200_000, 1);
+  const log = w.write(".codex/sessions/2026/01/a.jsonl", line(shot).repeat(5) + line(shot, "é"));
+  const other = w.write(".claude/projects/p/it's (odd) $name.jsonl", line(shot));
+  const [bytes, before] = [fs.readFileSync(log), identity(log)];
+
+  expect((await w.cli("run")).code).toBe(0);
+
+  expect(identity(log)).toEqual(before);
+  expect(allocated(log)).toBeLessThan(bytes.length / 20);
+  expect(allocated(other)).toBeLessThan(50_000);
+  const text = fs.readFileSync(log, "utf8");
+  expect(
+    text
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l).text),
+  ).toEqual([..."look ".repeat(5).trim().split(" "), "é"]);
+  // Seven copies of one screenshot, stored once.
+  expect(stored(w.path(".local/share/agent-media")).length).toBe(1);
+  expect((await w.cli("verify")).out).toContain("7 pointers), 0 broken");
+
+  expect((await w.cli("restore", log)).out).toContain("put back 6 items");
+  expect(fs.readFileSync(log).equals(bytes)).toBe(true);
+  expect(identity(log)).toEqual(before);
+});
+
+test("chat databases shrink, keep every row and share clips with the working folder", async () => {
+  using w = makeWorld();
+  const [clip, song] = [media("mp4", 2_000_000, 2), media("mp3", 300_000, 3)];
+  const db = w.path(`${AG}/conversations/c.db`);
+  writeChatDatabase(db, [field(5, clip), Buffer.concat([field(1, song), field(2, clip)])]);
+  const onDisk = w.write(`${AG}/brain/c/scratch/part_00.mp4`, clip);
+  const [contents, before] = [dump(db), identity(db)];
+
+  expect((await w.cli("run")).out).toContain("sharing: 1 duplicate media files");
+
+  expect(identity(db)).toEqual(before);
+  expect(allocated(db)).toBeLessThan(300_000);
+  expect(fs.readFileSync(onDisk).equals(clip)).toBe(true);
+  expect(stored(w.path(".local/share/agent-media")).length).toBe(2);
+  expect(dump(db)).not.toBe(contents);
+
+  expect((await w.cli("restore", db)).out).toContain("put back 3 items");
+  expect(dump(db)).toBe(contents);
+  expect(identity(db)).toEqual(before);
+});
+
+test("recent, open and unsaved chats are left alone", async () => {
+  using w = makeWorld();
+  const shot = media("png", 100_000, 4);
+  const recent = w.write(".codex/sessions/recent.jsonl", line(shot), 2);
+  const open = w.write(".codex/sessions/open.jsonl", line(shot));
+  const db = w.path(`${AG}/conversations/live.db`);
+  writeChatDatabase(db, [field(5, media("mp4", 100_000, 5))]);
+  const held = fs.openSync(open, "r");
+  // A second connection keeps the WAL from being folded in.
+  const live = new Database(db);
+  live.run("update steps set status = 2");
+  const before = [recent, open, db].map((p) => Bun.hash(fs.readFileSync(p)));
+
+  const run = await w.cli("run");
+  live.close();
+  fs.closeSync(held);
+
+  expect(run.code).toBe(0);
+  expect(run.out).toContain("moved 0 items");
+  const reread = [recent, open].map((p) => Bun.hash(fs.readFileSync(p)));
+  expect(reread).toEqual(before.slice(0, 2));
+  using after = new Database(db);
+  expect(after.query("select status from steps").values()).toEqual([[2]]);
+});
+
+test("a second run has nothing to do, and a dry run changes nothing", async () => {
+  using w = makeWorld();
+  const log = w.write(".pi/agent/logs/a.log", "the same line again\n".repeat(20_000));
+  const chat = w.write(".claude/projects/p/a.jsonl", line(media("png", 90_000, 6)));
+  w.write(`${AG}/brain/noise.txt`, media("jpg", 90_000, 7));
+  const before = allocated(log);
+
+  await w.cli("run", "--dry-run");
+  expect(allocated(log)).toBe(before);
+  expect(fs.existsSync(w.path(".local/share/agent-media"))).toBe(false);
+
+  await w.cli("run");
+  expect(allocated(log)).toBeLessThan(before / 5);
+  expect((await w.cli("run")).out).toContain(
+    "0 chats to check for media, 0 files (0.0 MB) to compress",
+  );
+  expect(fs.readdirSync(w.path(".local/state/agent-compress/stage"))).toEqual([]);
+
+  // Resuming a chat works, and it is picked up again once idle.
+  fs.appendFileSync(chat, line(media("png", 90_000, 8)));
+  fs.utimesSync(chat, 1_700_000_000, 1_700_000_000);
+  expect((await w.cli("run")).out).toContain("moved 1 items out of 1 chats");
+});
+
+test("lost or damaged media is reported and never written into a chat", async () => {
+  using w = makeWorld();
+  const log = w.write(".codex/sessions/a.jsonl", line(media("png", 90_000, 9)));
+  await w.cli("strip", log);
+  const stripped = fs.readFileSync(log);
+  const [file] = (await w.cli("media", log)).out.trim().split("\n");
+  fs.writeFileSync(file ?? "", media("png", 90_000, 10));
+
+  const [verify, restore] = [await w.cli("verify"), await w.cli("restore", log)];
+  expect(verify.code).toBe(1);
+  expect(verify.out).toContain("is damaged");
+  expect(restore.code).toBe(1);
+  expect(restore.out).toContain("FAILED");
+  expect(fs.readFileSync(log).equals(stripped)).toBe(true);
+});
+
+test("only one run at a time", async () => {
+  using w = makeWorld();
+  fs.mkdirSync(w.path(".local/state/agent-compress"), { recursive: true });
+  const O_EXLOCK = 0x20;
+  const flags = fs.constants.O_CREAT | fs.constants.O_RDWR | O_EXLOCK;
+  const lock = fs.openSync(w.path(".local/state/agent-compress/lock"), flags);
+  const run = await w.cli("run");
+  fs.closeSync(lock);
+  expect(run.code).toBe(1);
+  expect(run.out).toContain("another run is in progress");
+});

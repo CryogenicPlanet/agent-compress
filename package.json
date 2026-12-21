@@ -1,0 +1,36 @@
+{
+  "name": "agent-compress",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Keep every AI agent chat, at a fraction of the disk space, still readable by normal tools.",
+  "type": "module",
+  "bin": {
+    "agent-compress": "src/main.ts"
+  },
+  "scripts": {
+    "prepare": "effect-tsgo patch --typescript --oxlint",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
+    "lint": "oxlint --type-aware src tests bench scripts",
+    "typecheck": "tsc --noEmit",
+    "invariants": "bun scripts/check-invariants.ts",
+    "test": "bun test ./tests",
+    "check": "bun run format:check && bun run lint && bun run typecheck && bun run invariants && bun run test",
+    "bench": "bun bench/bench.ts",
+    "setup": "bun scripts/install.ts"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.0.0-rc.113",
+    "effect": "4.0.0-rc.113"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.44.0",
+    "bun-types": "1.4.2",
+    "oxlint": "1.82.0",
+    "oxlint-tsgolint": "7.0.2001",
+    "typescript": "7.0.2"
+  },
+  "overrides": {
+    "@effect/platform-node-shared": "4.0.0-rc.113"
+  }
+}

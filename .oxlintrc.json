@@ -1,0 +1,26 @@
+{
+  "extends": ["./node_modules/@effect/tsgo/oxlint-presets/recommended.json"],
+  "ignorePatterns": ["**/dist/**", "repos/**"],
+  "rules": {
+    "typescript/no-explicit-any": "error",
+    "typescript/consistent-type-imports": "error",
+    "effecttsgo/extends-native-error": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["src/platform/**/*.ts"],
+      "rules": { "effecttsgo/node-builtin-import": "off" }
+    },
+    {
+      "files": ["tests/**/*.ts", "bench/**/*.ts", "scripts/**/*.ts"],
+      "rules": {
+        "typescript/await-thenable": "off",
+        "effecttsgo/node-builtin-import": "off",
+        "effecttsgo/async-function": "off",
+        "effecttsgo/global-console": "off",
+        "effecttsgo/process-env": "off",
+        "effecttsgo/global-date": "off"
+      }
+    }
+  ]
+}
